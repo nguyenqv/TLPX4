@@ -28,9 +28,14 @@ param set-default FW_PR_FF 0.11
 param set-default FW_PR_I 0.3
 param set-default FW_PR_P 0.08
 
-param set-default FW_RR_FF 0.11
+# Roll rate: the glider rolls about 5.4 rad/s per unit of roll torque, so following a rate asked for takes a feed-forward
+# near 1/5.4. With 0.11 and P 0.03 (scaled from 4099) the roll rate came to 0.68 of what was asked, 0.3 to 0.4 s late,
+# and the roll followed its setpoint 0.7 s late: 4.6 deg off in the soaring mode's turns, and up to 12 deg past what
+# PX4 asked for as Return began. With 0.18 and 0.08: 0.89 of the rate, the roll 0.45 s late, 2.7 deg off, no more
+# wobble in gusts (2026-11-28, gz SITL, ten entries into Return a flight).
+param set-default FW_RR_FF 0.18
 param set-default FW_RR_I 0.2
-param set-default FW_RR_P 0.03
+param set-default FW_RR_P 0.08
 
 param set-default FW_YR_FF 0.34
 # No integrator on the rudder: in a turn the yaw rate follows the bank, the rudder cannot
@@ -41,6 +46,11 @@ param set-default FW_YR_P 0.2
 
 param set-default FW_PSP_OFF 2
 param set-default FW_P_LIM_MAX 32
+# PX4's own bank limit (Return, Hold, the path to a point): the stall in a level turn at it stays 15 % under the trim
+# airspeed, as for the soaring guidance's own 28 deg. PX4's 50 deg is at the stall at trim (7.9 / sqrt(cos 50) = 9.85
+# m/s): as Return began PX4 asked for its 50 deg one way and then the other, and the glider banked to 61 deg. With 30
+# no entry into Return went past 40 deg (2026-11-28). The soaring mode sets its own, smaller limit.
+param set-default FW_R_LIM 30
 param set-default FW_P_LIM_MIN -15
 
 param set-default FW_SPOILERS_LND 0.4
@@ -61,7 +71,17 @@ param set-default FW_T_CLMB_R_SP 2.5
 # PX4 sets the throttle for a climb in proportion between trim and this. 3.5 gave 62 % for
 # 1.5 m/s where 65 % is needed, and the motor climbs were flown 0.6 m/s slow.
 param set-default FW_T_CLMB_MAX 3.0
-param set-default FW_T_SINK_MAX 2.5
+# The largest sink PX4 asks for (Return's descent, any descent to a lower height): no more than the glider
+# makes with the motor off below its largest airspeed. TECS can lose energy only as fast as FW_T_SINK_MIN says,
+# so a descent beyond that goes into speed: with 2.5 m/s PX4's Return took the glider to 21 to 24 m/s
+# (FW_AIRSPD_MAX 18); with 1.5 m/s to 15 m/s and the Hold after it to 18.6; with 1.0 m/s it came down at
+# 0.7 m/s and 10 to 14 m/s (2026-11-28, gz SITL).
+param set-default FW_T_SINK_MAX 1.0
+# No throttle for the bank (PX4's default 15). TECS slows down by no more than half of FW_T_SINK_MIN x g over the
+# airspeed; once fast, PX4's 80 m loiter needs its 50 deg bank limit, and 15 x (1/cos 50 deg - 1) = 8.3 outweighs
+# that: PX4's Hold circled at 28 m/s and 80 % throttle for 13 minutes after a GPS failsafe. With 0 the same Hold
+# was back under 18 m/s in 90 s. The throttle integrator covers a steady turn.
+param set-default FW_T_RLL2THR 0
 param set-default FW_T_SINK_MIN 0.65
 
 param set-default FW_W_EN 1
