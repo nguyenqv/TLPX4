@@ -222,7 +222,7 @@ parameters:
         short: Pitch integrator to throttle gain without airspeed
         long: Normalized throttle added per radian of positive TECS pitch integrator while no valid airspeed
           is used for control. At constant altitude the pitch integrator grows with the angle of attack a lower airspeed
-          needs, so this feeds the airspeed back to the throttle. Set to 0 to disable.
+          needs, so this feeds the airspeed back to the throttle. When the airspeed becomes valid again the term ends at once and the throttle steps down by it. Set to 0 to disable.
       type: float
       default: 0.0
       min: 0.0

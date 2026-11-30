@@ -363,7 +363,6 @@ private:
 	FRIEND_TEST(TECSControlTest, PitchIntegratorResetsCorruptedState);
 	// Sets _pitch_integ_state directly to check the airspeed-less throttle it adds.
 	FRIEND_TEST(TECSControlTest, AirspeedlessPitchIntegratorToThrottle);
-	FRIEND_TEST(TECSControlTest, AirspeedlessPitchThrottleHandedOverWhenAirspeedReturns);
 	FRIEND_TEST(TECSControlTest, AirspeedlessPitchThrottleWithinLimits);
 
 	/**
@@ -636,7 +635,6 @@ private:
 	float _pitch_integ_state{0.0f};				///< Pitch integrator state [rad].
 	float _fast_descend_prev{0.0f};				///< Fast descend ratio of the last update [0,1].
 	float _throttle_integ_state{0.0f};			///< Throttle integrator state [-].
-	bool _airspeed_enabled_prev{true};			///< Airspeed enabled at the last throttle update.
 
 	// Output
 	DebugOutput _debug_output;				///< Debug output.
