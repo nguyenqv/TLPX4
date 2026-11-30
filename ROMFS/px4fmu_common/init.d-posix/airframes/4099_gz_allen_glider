@@ -49,10 +49,20 @@ param set-default FW_R_LIM 30
 param set-default EKF2_GPS_MODE 1
 # A GPS fix that sticks: in the second or two before PX4 marks the GPS faulty, and whenever it takes the stuck fix back
 # for a moment, PX4 resets its heading to the one it estimates from the GPS velocity (the stuck one), declares the
-# magnetometer faulty, and its attitude goes wrong: both such flights with the soaring mode circling on were flown into
-# the ground with it on, none of four with it off, the heading held by the magnetometer within 5 deg (2026-12-01).
+# magnetometer faulty, and its attitude goes wrong: with the soaring mode circling on, two of three such flights were
+# flown into the ground with it on (in the third it did not fire), none of six with it off, the heading held by the
+# magnetometer within 5 deg (2026-12-01).
 # EKF2_GSF_RESET is TLPX4's (dyna_soaring branch); a PX4 without it keeps the reset on.
 param set-default EKF2_GSF_RESET 0
+# The pitot judged by PX4's checks as PX4 has them (ASPD_DO_CHECKS 7: data missing, stuck, and against the GPS's ground
+# speed less PX4's wind): they found a pitot reading 40 % low in 47 s and one stuck in 2 s. Without the GPS check the one
+# reading low went unnoticed and the glider was flown at 14 m/s for PX4's 10; with EKF2_GPS_MODE 1 and EKF2_GSF_RESET 0
+# none of eleven GPS faults set it off (2026-12-01).
+param set-default ASPD_DO_CHECKS 7
+# Once PX4 has declared the pitot failed, fly on the ground speed less the wind (with the GPS good). Without an airspeed
+# PX4's Hold slowed the glider and stalled it into the ground, three of three; with this the soaring mode flew on at
+# 10 m/s through the air (2026-12-01).
+param set-default ASPD_FALLBACK 1
 param set-default FW_P_LIM_MIN -15
 
 param set-default FW_SPOILERS_LND 0.4
