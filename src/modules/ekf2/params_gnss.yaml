@@ -65,6 +65,17 @@ parameters:
       max: 5.0
       unit: m/s
       decimal: 2
+    EKF2_GSF_RESET:
+      description:
+        short: In-flight emergency yaw reset to the EKF-GSF yaw estimate
+        long: If enabled, the heading is reset to the EKF-GSF yaw estimate in flight when GNSS velocity or position
+          fusion has been failing for a second and the two headings differ by more than 25 deg. The EKF-GSF yaw comes
+          from the GNSS velocity, so a GNSS that sticks or lies makes it wrong, and the reset then turns the heading
+          wrong by as much, the magnetometer is declared faulty and the attitude is tilted by fusing airspeed with that
+          heading. Disable for a fixed-wing vehicle with a magnetometer and an airspeed sensor, whose heading does not
+          depend on the GNSS.
+      type: boolean
+      default: 1
     EKF2_GSF_TAS:
       description:
         short: Default value of true airspeed used in EKF-GSF AHRS calculation

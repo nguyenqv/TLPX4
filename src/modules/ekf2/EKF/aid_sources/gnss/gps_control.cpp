@@ -124,7 +124,7 @@ void Ekf::controlGpsFusion(const imuSample &imu_delayed)
 
 		bool do_vel_pos_reset = false;
 
-		if (!_control_status.flags.gnss_fault && _control_status.flags.in_air && isYawFailure()) {
+		if (_params.ekf2_gsf_reset && !_control_status.flags.gnss_fault && _control_status.flags.in_air && isYawFailure()) {
 			const bool velocity_fusion_failure =  _aid_src_gnss_vel.innovation_rejected
 							      && isTimedOut(_time_last_hor_vel_fuse, _params.EKFGSF_reset_delay)
 							      && (_time_last_hor_vel_fuse > _time_last_on_ground_us);
