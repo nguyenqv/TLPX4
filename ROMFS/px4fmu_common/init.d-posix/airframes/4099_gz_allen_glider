@@ -40,6 +40,13 @@ param set-default FW_P_LIM_MAX 32
 # PX4's own bank limit: the stall in a level turn at it 15 % under the trim airspeed (see 4098_gz_allen_glider_heron,
 # where PX4's 50 deg took the glider to 61 deg as Return began; this glider's roll loop has not been measured).
 param set-default FW_R_LIM 30
+# A GPS fix that sticks: PX4 resets its position (and its heading, from the stuck GPS velocity) to it as long as nothing
+# else aids its position, fuses the stuck velocity with that heading, which tilts its attitude, and then declares its
+# airspeed failed. In the simulator PX4 flew the glider into the ground in five of seven such flights (2026-11-30). With
+# 1 PX4 does not reset to the GPS while the airspeed aids its estimate: it marks the GPS as faulty, flies on its air
+# data (its own failsafe then flies Return) and takes the GPS back once it is good; none of four such flights was lost,
+# and a GPS outage of two minutes and a flight with no fault went as before.
+param set-default EKF2_GPS_MODE 1
 param set-default FW_P_LIM_MIN -15
 
 param set-default FW_SPOILERS_LND 0.4
