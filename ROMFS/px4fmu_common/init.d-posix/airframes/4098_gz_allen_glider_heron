@@ -59,6 +59,12 @@ param set-default FW_P_LIM_MIN -15
 # data (its own failsafe then flies Return) and takes the GPS back once it is good; none of four such flights was lost,
 # and a GPS outage of two minutes and a flight with no fault went as before.
 param set-default EKF2_GPS_MODE 1
+# A GPS fix that sticks: in the second or two before PX4 marks the GPS faulty, and whenever it takes the stuck fix back
+# for a moment, PX4 resets its heading to the one it estimates from the GPS velocity (the stuck one), declares the
+# magnetometer faulty, and its attitude goes wrong: both such flights with the soaring mode circling on were flown into
+# the ground with it on, none of four with it off, the heading held by the magnetometer within 5 deg (2026-12-01).
+# EKF2_GSF_RESET is TLPX4's (dyna_soaring branch); a PX4 without it keeps the reset on.
+param set-default EKF2_GSF_RESET 0
 
 param set-default FW_SPOILERS_LND 0.4
 
