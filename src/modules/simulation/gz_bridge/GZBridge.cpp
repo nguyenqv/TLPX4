@@ -588,11 +588,48 @@ void GZBridge::airspeedCallback(const gz::msgs::AirSpeed &msg)
 	id.devid_s.bus = 1;
 	id.devid_s.address = 1;
 
+	// Failure injection (failure airspeed off|stuck|wrong), as in sensor_airspeed_sim: off publishes nothing, stuck repeats
+	// the last pressure, wrong is a pitot blocking: the pressure ramped down to 30 % of what it is over 30 s.
+	_failure_config.update();
+	const failure_injection::Mode aspd_mode = _failure_config.mode(failure_injection_s::FAILURE_UNIT_SENSOR_AIRSPEED, 1);
+
+	if (aspd_mode == failure_injection::Mode::Off) {
+		_airspeed_blocked_timestamp = 0;
+		_airspeed_stuck_valid = false;
+		return;
+	}
+
+	float diff_pressure_pa = msg.diff_pressure();
+
+	if (aspd_mode == failure_injection::Mode::Stuck) {
+		if (!_airspeed_stuck_valid) {
+			_airspeed_stuck_pa = diff_pressure_pa;
+			_airspeed_stuck_valid = true;
+		}
+
+		diff_pressure_pa = _airspeed_stuck_pa;
+
+	} else {
+		_airspeed_stuck_valid = false;
+	}
+
+	if (aspd_mode == failure_injection::Mode::Wrong) {
+		if (_airspeed_blocked_timestamp == 0) {
+			_airspeed_blocked_timestamp = timestamp;
+		}
+
+		const float ramp = static_cast<float>(timestamp - _airspeed_blocked_timestamp) / 30e6f;
+		diff_pressure_pa *= math::constrain(1.f - ramp, 0.3f, 1.f);
+
+	} else {
+		_airspeed_blocked_timestamp = 0;
+	}
+
 	differential_pressure_s report{};
 	report.timestamp = timestamp;
 	report.timestamp_sample = timestamp;
 	report.device_id = id.devid;
-	report.differential_pressure_pa = msg.diff_pressure(); // hPa to Pa;
+	report.differential_pressure_pa = diff_pressure_pa; // hPa to Pa;
 	_temperature = static_cast<float>(msg.temperature()) + atmosphere::kAbsoluteNullCelsius; // K to C
 	report.temperature = _temperature;
 	report.pitot_temperature = NAN;

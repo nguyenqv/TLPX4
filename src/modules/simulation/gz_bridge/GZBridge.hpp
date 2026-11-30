@@ -188,6 +188,10 @@ private:
 	failure_injection::Config _failure_config;
 	failure_injection::Stuck<sensor_gnss_s> _gnss_stuck[_MAX_GNSS_SENSORS];
 	failure_injection::Stuck<vehicle_odometry_s> _visual_odometry_stuck{};
+	// Airspeed failure injection (airspeedCallback)
+	hrt_abstime _airspeed_blocked_timestamp{0};
+	float _airspeed_stuck_pa{0.f};
+	bool _airspeed_stuck_valid{false};
 
 	GZMixingInterfaceESC   _mixing_interface_esc{_node};
 	GZMixingInterfaceServo _mixing_interface_servo{_node};
