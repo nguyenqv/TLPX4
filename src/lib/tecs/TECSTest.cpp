@@ -1141,6 +1141,56 @@ TEST(TECSControlTest, AirspeedlessThrottleRisesWithPitchIntegrator)
 		    on.pitch_integ_to_throttle_airspeedless * pitch_integrator, 1e-5f);
 }
 
+// When the airspeed becomes valid again the throttle taken from the pitch integrator is handed to the throttle
+// integrator, so that the throttle does not step down.
+TEST(TECSControlTest, AirspeedlessPitchThrottleHandedOverWhenAirspeedReturns)
+{
+	TECSControl::Param param = makeParam();
+	param.pitch_integ_to_throttle_airspeedless = 2.f;
+	TECSControl::Flag without_airspeed = makeFlag();
+	without_airspeed.airspeed_enabled = false;
+	const TECSControl::Flag with_airspeed = makeFlag();
+	const TECSControl::Input input = makeInput();
+	const TECSControl::Setpoint setpoint = makeSetpoint();
+
+	TECSControl control;
+	control.initialize(setpoint, input, param, without_airspeed);
+	control._pitch_integ_state = 0.05f;
+	control.update(kDt, setpoint, input, param, without_airspeed);
+	const float before = control.getThrottleSetpoint();
+	control.update(kDt, setpoint, input, param, with_airspeed);
+	EXPECT_NEAR(control.getThrottleSetpoint(), before, 0.01f);
+}
+
+// The throttle taken from the pitch integrator stays within the throttle limits: none with the motor off.
+TEST(TECSControlTest, AirspeedlessPitchThrottleWithinLimits)
+{
+	TECSControl::Param param = makeParam();
+	param.pitch_integ_to_throttle_airspeedless = 10.f;
+	TECSControl::Flag flag = makeFlag();
+	flag.airspeed_enabled = false;
+	const TECSControl::Input input = makeInput();
+	const TECSControl::Setpoint setpoint = makeSetpoint();
+
+	param.throttle_min = 0.f;
+	param.throttle_max = 0.f;
+	param.throttle_trim = 0.f;
+	TECSControl control;
+	control.initialize(setpoint, input, param, flag);
+	control._pitch_integ_state = 0.2f;
+	control.update(kDt, setpoint, input, param, flag);
+	EXPECT_FLOAT_EQ(control.getThrottleSetpoint(), 0.f);
+
+	param = makeParam();
+	param.pitch_integ_to_throttle_airspeedless = 10.f;
+	param.throttle_max = 0.4f;
+	TECSControl capped;
+	capped.initialize(setpoint, input, param, flag);
+	capped._pitch_integ_state = 0.2f;
+	capped.update(kDt, setpoint, input, param, flag);
+	EXPECT_FLOAT_EQ(capped.getThrottleSetpoint(), 0.4f);
+}
+
 namespace
 {
 

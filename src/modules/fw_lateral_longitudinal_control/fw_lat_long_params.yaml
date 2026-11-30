@@ -207,8 +207,9 @@ parameters:
         short: Maximum absolute pitch angle setpoint without airspeed
         long: Applies while no valid airspeed is used for control (sensor failed or FW_USE_AIRSPD disabled).
           TECS then holds the altitude with pitch alone, and the airspeed can decay into a stall while the pitch rises.
-          Not applied while takeoff or landing set their own pitch limits. FW_P_LIM_MAX still applies.
-          Set to 0 to disable.
+          It limits the absolute pitch, so the angle of attack it allows grows in a descent. Not applied while
+          takeoff or the landing flare set their own pitch limits; the landing approach before the flare is limited.
+          FW_P_LIM_MAX still applies. Set to 0 to disable.
       type: float
       default: 0.0
       unit: deg

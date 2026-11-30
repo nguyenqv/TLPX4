@@ -619,6 +619,14 @@ void TECSControl::_calcThrottleControlUpdate(float dt, const STERateLimit &limit
 {
 	const float STE_rate_to_throttle = _steRateToThrottle(limit);
 
+	// When the airspeed becomes valid again, hand the throttle taken from the pitch integrator over to the throttle
+	// integrator, so that the throttle does not step down (FW_T_NAS_P2THR).
+	if (flag.airspeed_enabled && !_airspeed_enabled_prev) {
+		_throttle_integ_state += param.pitch_integ_to_throttle_airspeedless * math::max(0.0f, _pitch_integ_state);
+	}
+
+	_airspeed_enabled_prev = flag.airspeed_enabled;
+
 	// Integral handling
 	if (flag.airspeed_enabled) {
 		if (param.integrator_gain_throttle > FLT_EPSILON) {
