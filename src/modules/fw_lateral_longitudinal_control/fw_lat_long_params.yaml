@@ -202,3 +202,41 @@ parameters:
       max: 15.0
       decimal: 1
       increment: 0.5
+    FW_P_LIM_NAS:
+      description:
+        short: Maximum absolute pitch angle setpoint without airspeed
+        long: Applies while no valid airspeed is used for control (sensor failed or FW_USE_AIRSPD disabled).
+          TECS then holds the altitude with pitch alone, and the airspeed can decay into a stall while the pitch rises.
+          Not applied while takeoff or landing set their own pitch limits. FW_P_LIM_MAX still applies.
+          Set to 0 to disable.
+      type: float
+      default: 0.0
+      unit: deg
+      min: 0.0
+      max: 80.0
+      decimal: 1
+      increment: 0.5
+    FW_T_NAS_P2THR:
+      description:
+        short: Pitch integrator to throttle gain without airspeed
+        long: Normalized throttle added per radian of positive TECS pitch integrator while no valid airspeed
+          is used for control. At constant altitude the pitch integrator grows with the angle of attack a lower airspeed
+          needs, so this feeds the airspeed back to the throttle. Set to 0 to disable.
+      type: float
+      default: 0.0
+      min: 0.0
+      max: 10.0
+      decimal: 2
+      increment: 0.1
+    FW_T_NAS_SPEW:
+      description:
+        short: Maximum height weighting without airspeed
+        long: Upper limit of the TECS height weighting in the pitch loop while no valid airspeed is used for control.
+          The weighting is otherwise 2 then, and the pitch feedforward asks for twice the climb angle of the height
+          rate setpoint. 1 feeds forward the climb angle itself, with half the pitch damping and integrator rate.
+      type: float
+      default: 2.0
+      min: 1.0
+      max: 2.0
+      decimal: 1
+      increment: 0.1

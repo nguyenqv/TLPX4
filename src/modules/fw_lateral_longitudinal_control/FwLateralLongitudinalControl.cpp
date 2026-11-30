@@ -125,6 +125,8 @@ FwLateralLongitudinalControl::parameters_update()
 	_tecs.set_ste_rate_time_const(_param_ste_rate_time_const.get());
 	_tecs.set_seb_rate_ff_gain(_param_seb_rate_ff.get());
 	_tecs.set_level_flight_pitch(radians(_param_fw_psp_off.get()));
+	_tecs.set_airspeedless_spe_weight_max(_param_fw_t_nas_spew.get());
+	_tecs.set_airspeedless_pitch_integ_to_throttle(_param_fw_t_nas_p2thr.get());
 
 	_roll_slew_rate.setSlewRate(radians(_param_fw_pn_r_slew_max.get()));
 
@@ -225,10 +227,18 @@ void FwLateralLongitudinalControl::Run()
 			// If the both altitude and height rate are set, set altitude setpoint to NAN
 			const float altitude_sp = PX4_ISFINITE(_long_control_sp.height_rate) ? NAN : _long_control_sp.altitude;
 
+			// Without airspeed TECS holds the altitude with pitch alone and nothing controls the airspeed, which can
+			// decay into a stall while the pitch rises. Cap the pitch then, unless takeoff or landing set pitch limits.
+			float pitch_max = _long_configuration.pitch_max;
+
+			if (!_airspeed_valid && !_pitch_limits_from_configuration && (_param_fw_p_lim_nas.get() > FLT_EPSILON)) {
+				pitch_max = math::max(math::min(pitch_max, radians(_param_fw_p_lim_nas.get())), _long_configuration.pitch_min);
+			}
+
 			current_flight_phase = tecs_update_pitch_throttle(
 						       control_interval, altitude_sp, airspeed_sp_eas,
 						       _long_configuration.pitch_min,
-						       _long_configuration.pitch_max,
+						       pitch_max,
 						       _long_configuration.throttle_min,
 						       _long_configuration.throttle_max,
 						       _long_configuration.sink_rate_target,
@@ -731,13 +741,13 @@ void FwLateralLongitudinalControl::updateAirspeed() {
 	}
 
 	// no airspeed updates for one second --> declare invalid
-	const bool airspeed_valid = hrt_elapsed_time(&_time_airspeed_last_valid) < 1_s;
+	_airspeed_valid = hrt_elapsed_time(&_time_airspeed_last_valid) < 1_s;
 
-	if (!airspeed_valid) {
+	if (!_airspeed_valid) {
 		_long_control_state.eas2tas = 1.f;
 	}
 
-	_tecs.enable_airspeed(airspeed_valid);
+	_tecs.enable_airspeed(_airspeed_valid);
 }
 
 float
@@ -873,10 +883,14 @@ void FwLateralLongitudinalControl::setDefaultLongitudinalControlConfiguration(hr
 	_long_configuration.sink_rate_target = _param_sinkrate_target.get();
 	_long_configuration.disable_underspeed_protection = false;
 	_long_configuration.enforce_low_height_condition = false;
+	_pitch_limits_from_configuration = false;
 }
 
 void FwLateralLongitudinalControl::updateLongitudinalControlConfiguration(const longitudinal_control_configuration_s &configuration_in) {
 	_long_configuration.timestamp = configuration_in.timestamp;
+
+	// takeoff and landing set their own pitch limits; FW_P_LIM_NAS must not narrow them
+	_pitch_limits_from_configuration = PX4_ISFINITE(configuration_in.pitch_min) || PX4_ISFINITE(configuration_in.pitch_max);
 
 	if (PX4_ISFINITE(configuration_in.pitch_min)) {
 		_long_configuration.pitch_min = math::constrain(configuration_in.pitch_min, radians(_param_fw_p_lim_min.get()), radians(_param_fw_p_lim_max.get()));

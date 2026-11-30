@@ -246,11 +246,13 @@ public:
 		float pitch_speed_weight;				///< Speed control weighting used by pitch demand calculation.
 		float integrator_gain_pitch;				///< Integrator gain used by the pitch demand calculation.
 		float pitch_damping_gain;				///< Damping gain of the pitch demand calculation [s].
+		float spe_weight_max_airspeedless;			///< Upper limit of the height weighting without airspeed, in [1,2].
 
 		// Throttle control param
 		float integrator_gain_throttle;				///< Integrator gain used by the throttle demand calculation.
 		float throttle_damping_gain;				///< Damping gain of the throttle demand calculation [s].
 		float throttle_slewrate;				///< Throttle demand slew rate limit [1/s].
+		float pitch_integ_to_throttle_airspeedless;		///< Throttle added per positive pitch integrator without airspeed [1/rad].
 
 		float load_factor_correction;				///< Gain from normal load factor increase to total energy rate demand [m²/s³].
 		float load_factor;					///< Additional normal load factor.
@@ -359,6 +361,8 @@ private:
 	// safety reset in _calcPitchControlUpdate, which the public update() path cannot
 	// reach on its own because the integrator-input guard rejects bad input first.
 	FRIEND_TEST(TECSControlTest, PitchIntegratorResetsCorruptedState);
+	// Sets _pitch_integ_state directly to check the airspeed-less throttle it adds.
+	FRIEND_TEST(TECSControlTest, AirspeedlessPitchIntegratorToThrottle);
 
 	/**
 	 * @brief Specific total energy rate limit.
@@ -745,6 +749,18 @@ public:
 	void set_seb_rate_ff_gain(float ff_gain) { _control_param.seb_rate_ff = ff_gain; }
 
 	/**
+	 * Set the upper limit of the height weighting in the pitch loop while the airspeed is disabled [-], in [1,2].
+	 * 2 keeps the default weighting, 1 makes the climb feedforward equal to the climb angle.
+	 */
+	void set_airspeedless_spe_weight_max(float weight) { _control_param.spe_weight_max_airspeedless = weight; }
+
+	/**
+	 * Set the throttle added per radian of positive pitch integrator while the airspeed is disabled [1/rad].
+	 * 0 disables it.
+	 */
+	void set_airspeedless_pitch_integ_to_throttle(float gain) { _control_param.pitch_integ_to_throttle_airspeedless = gain; }
+
+	/**
 	 * Set the pitch angle in level flight at trim airspeed [rad], fed forward as the pitch at zero climb angle
 	 */
 	void set_level_flight_pitch(float pitch) { _control_param.level_flight_pitch = pitch; }
@@ -864,9 +880,11 @@ private:
 		.pitch_speed_weight = 1.0f,
 		.integrator_gain_pitch = 0.0f,
 		.pitch_damping_gain = 0.0f,
+		.spe_weight_max_airspeedless = 2.0f,
 		.integrator_gain_throttle = 0.0f,
 		.throttle_damping_gain = 0.0f,
 		.throttle_slewrate = 0.0f,
+		.pitch_integ_to_throttle_airspeedless = 0.0f,
 		.load_factor_correction = 0.0f,
 		.load_factor = 1.0f,
 		.fast_descend = 0.f

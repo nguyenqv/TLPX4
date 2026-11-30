@@ -149,6 +149,7 @@ private:
 		(ParamFloat<px4::params::FW_R_LIM>) _param_fw_r_lim,
 		(ParamFloat<px4::params::FW_P_LIM_MAX>) _param_fw_p_lim_max,
 		(ParamFloat<px4::params::FW_P_LIM_MIN>) _param_fw_p_lim_min,
+		(ParamFloat<px4::params::FW_P_LIM_NAS>) _param_fw_p_lim_nas,
 		(ParamFloat<px4::params::FW_PN_R_SLEW_MAX>) _param_fw_pn_r_slew_max,
 		(ParamFloat<px4::params::FW_T_HRATE_FF>) _param_fw_t_hrate_ff,
 		(ParamFloat<px4::params::FW_T_ALT_TC>) _param_fw_t_h_error_tc,
@@ -158,6 +159,8 @@ private:
 		(ParamFloat<px4::params::FW_T_PTCH_DAMP>) _param_fw_t_ptch_damp,
 		(ParamFloat<px4::params::FW_T_RLL2THR>) _param_fw_t_rll2thr,
 		(ParamFloat<px4::params::FW_T_SINK_MAX>) _param_fw_t_sink_max,
+		(ParamFloat<px4::params::FW_T_NAS_P2THR>) _param_fw_t_nas_p2thr,
+		(ParamFloat<px4::params::FW_T_NAS_SPEW>) _param_fw_t_nas_spew,
 		(ParamFloat<px4::params::FW_T_TAS_TC>) _param_fw_t_tas_error_tc,
 		(ParamFloat<px4::params::FW_T_THR_DAMPING>) _param_fw_t_thr_damping,
 		(ParamFloat<px4::params::FW_T_VERT_ACC>) _param_fw_t_vert_acc,
@@ -180,6 +183,8 @@ private:
 	hrt_abstime _last_time_loop_ran{};
 	uint8_t _z_reset_counter{UINT8_C(0)};
 	uint64_t _time_airspeed_last_valid{UINT64_C(0)};
+	bool _airspeed_valid{false}; ///< true if a valid airspeed is used for control
+	bool _pitch_limits_from_configuration{false}; ///< true if the longitudinal configuration sets a pitch limit (takeoff, landing)
 	float _air_density{atmosphere::kAirDensitySeaLevelStandardAtmos};
 	// Smooths changes in the altitude tracking error time constant value
 	SlewRate<float> _tecs_alt_time_const_slew_rate;

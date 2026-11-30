@@ -387,6 +387,13 @@ TECSControl::SpecificEnergyWeighting TECSControl::_updateSpeedAltitudeWeights(co
 	weight.spe_weighting = constrain(2.0f - pitch_speed_weight, 0.f, 2.f);
 	weight.ske_weighting = constrain(pitch_speed_weight, 0.f, 2.f);
 
+	if (!flag.airspeed_enabled) {
+		// Without airspeed the height weighting is 2, so the pitch feedforward asks for twice the climb angle of the
+		// height rate setpoint, and the damping and integrator rate are doubled too. A limit of 1 feeds forward the
+		// climb angle itself. Below 1 the pitch loop, the only height control left, would be weakened further.
+		weight.spe_weighting = min(weight.spe_weighting, constrain(param.spe_weight_max_airspeedless, 1.f, 2.f));
+	}
+
 	return weight;
 }
 
@@ -681,6 +688,11 @@ float TECSControl::_calcThrottleControlOutput(const STERateLimit &limit, const C
 		/* We want to avoid reducing the throttle output when switching from airspeed enabled mode into airspeedless mode.
 		  Thus, if the throttle integrator has a positive value, add it still to the throttle setpoint. */
 		throttle_setpoint += math::max(0.0f, _throttle_integ_state);
+
+		// Without airspeed nothing else feeds the airspeed back: pitch holds the height, and a speed lost to drag or
+		// sinking air is made up by a higher angle of attack, which the pitch integrator builds up. Turning its positive
+		// part into throttle closes a speed loop through the angle of attack. A negative part never removes throttle.
+		throttle_setpoint += param.pitch_integ_to_throttle_airspeedless * math::max(0.0f, _pitch_integ_state);
 	}
 
 

@@ -37,6 +37,8 @@
 
 #include "TECS.hpp"
 
+#include <lib/geo/geo.h>
+
 using namespace math;
 
 namespace
@@ -69,9 +71,11 @@ TECSControl::Param makeParam()
 	param.pitch_speed_weight = 1.f;
 	param.integrator_gain_pitch = 0.4f;
 	param.pitch_damping_gain = 0.1f;
+	param.spe_weight_max_airspeedless = 2.f; // the default: no limit on the height weighting without airspeed
 	param.integrator_gain_throttle = 0.3f;
 	param.throttle_damping_gain = 0.1f;
 	param.throttle_slewrate = 0.f;
+	param.pitch_integ_to_throttle_airspeedless = 0.f; // the default: disabled
 	param.load_factor_correction = 0.f;
 	param.load_factor = 1.f;
 	param.fast_descend = 0.f;
@@ -1060,4 +1064,146 @@ TEST(TECSUnderspeedTest, AltitudeReferenceTracksSetpointWhenNotUndersped)
 
 	ASSERT_FLOAT_EQ(tecs.get_underspeed_ratio(), 0.f);
 	EXPECT_GT(tecs.getStatus().altitude_reference, altitude);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Flight without airspeed
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Without airspeed, a positive pitch integrator adds throttle in proportion to the gain, while a gain of 0, a negative
+// integrator or a valid airspeed leave the throttle unchanged.
+TEST(TECSControlTest, AirspeedlessPitchIntegratorToThrottle)
+{
+	TECSControl::Flag without_airspeed = makeFlag();
+	without_airspeed.airspeed_enabled = false;
+	const TECSControl::Flag with_airspeed = makeFlag();
+	const TECSControl::Input input = makeInput(); // level at the altitude reference: the integrator does not move
+	const TECSControl::Setpoint setpoint = makeSetpoint();
+	constexpr float kPitchIntegrator = 0.1f; // [rad]
+	constexpr float kGain = 2.f; // [1/rad]
+
+	const TECSControl::Param off = makeParam();
+	TECSControl::Param on = makeParam();
+	on.pitch_integ_to_throttle_airspeedless = kGain;
+
+	// Throttle after one update with the pitch integrator preset
+	const auto throttle = [&](const TECSControl::Param & param, const TECSControl::Flag & flag, float pitch_integrator) {
+		TECSControl control;
+		control.initialize(setpoint, input, param, flag);
+		control._pitch_integ_state = pitch_integrator;
+		control.update(kDt, setpoint, input, param, flag);
+		EXPECT_FLOAT_EQ(control._pitch_integ_state, pitch_integrator);
+		return control.getThrottleSetpoint();
+	};
+
+	// WHEN the gain is 0 THEN the pitch integrator does not change the throttle
+	EXPECT_FLOAT_EQ(throttle(off, without_airspeed, kPitchIntegrator), throttle(off, without_airspeed, 0.f));
+
+	// WHEN the gain is set THEN a positive pitch integrator adds gain times the integrator
+	EXPECT_NEAR(throttle(on, without_airspeed, kPitchIntegrator) - throttle(on, without_airspeed, 0.f),
+		    kGain * kPitchIntegrator, 1e-5f);
+
+	// AND a negative pitch integrator removes no throttle
+	EXPECT_FLOAT_EQ(throttle(on, without_airspeed, -kPitchIntegrator), throttle(on, without_airspeed, 0.f));
+
+	// WHEN the airspeed is enabled THEN the gain has no effect
+	EXPECT_FLOAT_EQ(throttle(on, with_airspeed, kPitchIntegrator), throttle(off, with_airspeed, kPitchIntegrator));
+}
+
+// Without airspeed, a standing climb demand builds up the pitch integrator; with the gain set the throttle rises with it.
+TEST(TECSControlTest, AirspeedlessThrottleRisesWithPitchIntegrator)
+{
+	const TECSControl::Param off = makeParam();
+	TECSControl::Param on = makeParam();
+	on.pitch_integ_to_throttle_airspeedless = 2.f;
+
+	TECSControl::Flag flag = makeFlag();
+	flag.airspeed_enabled = false;
+	const TECSControl::Input input = makeInput();
+	TECSControl::Setpoint setpoint = makeSetpoint();
+	setpoint.altitude_reference.alt = input.altitude + 1.f; // below the reference: the pitch integrator grows
+
+	TECSControl control_off;
+	control_off.initialize(setpoint, input, off, flag);
+	TECSControl control_on;
+	control_on.initialize(setpoint, input, on, flag);
+
+	for (int i = 0; i < 100; i++) {
+		control_off.update(kDt, setpoint, input, off, flag);
+		control_on.update(kDt, setpoint, input, on, flag);
+	}
+
+	const float pitch_integrator = control_on.getDebugOutput().pitch_integrator;
+	ASSERT_GT(pitch_integrator, 0.f);
+	EXPECT_FLOAT_EQ(control_off.getDebugOutput().pitch_integrator, pitch_integrator);
+	EXPECT_LT(control_on.getThrottleSetpoint(), off.throttle_max); // not saturated
+	EXPECT_NEAR(control_on.getThrottleSetpoint() - control_off.getThrottleSetpoint(),
+		    on.pitch_integ_to_throttle_airspeedless * pitch_integrator, 1e-5f);
+}
+
+namespace
+{
+
+constexpr float kClimbRate = 1.f; // [m/s]
+
+struct ClimbCommand {
+	float energy_balance_rate_sp; // [m²/s³]
+	float pitch_setpoint; // [rad]
+};
+
+// Commands while climbing exactly at a direct height rate setpoint, so only the feedforward moves the pitch.
+ClimbCommand climbWithHeightWeightLimit(float spe_weight_max, bool airspeed_enabled, float pitch_speed_weight = 1.f)
+{
+	TECSControl::Param param = makeParam();
+	param.spe_weight_max_airspeedless = spe_weight_max;
+	param.pitch_speed_weight = pitch_speed_weight;
+
+	TECSControl::Flag flag = makeFlag();
+	flag.airspeed_enabled = airspeed_enabled;
+	flag.detect_underspeed_enabled = false;
+
+	TECSControl::Input input = makeInput();
+	input.altitude_rate = kClimbRate;
+
+	TECSControl::Setpoint setpoint = makeSetpoint();
+	setpoint.altitude_rate_setpoint_direct = kClimbRate;
+
+	TECSControl control;
+	control.initialize(setpoint, input, param, flag);
+
+	for (int i = 0; i < 50; i++) { // long enough for the pitch rate limit
+		control.update(kDt, setpoint, input, param, flag);
+	}
+
+	return {control.getDebugOutput().energy_balance_rate_sp, control.getPitchSetpoint()};
+}
+
+} // namespace
+
+// Without airspeed the height weighting is 2, so the pitch feedforward is twice the climb angle of the height rate
+// setpoint. The limit caps the weighting: at 1 the feedforward is the climb angle itself.
+TEST(TECSControlTest, AirspeedlessHeightWeightingIsCapped)
+{
+	const float tas = makeInput().tas;
+
+	// WHEN the limit is 2 (default) THEN the weighting stays at 2 and the feedforward is twice the climb angle
+	const ClimbCommand unlimited = climbWithHeightWeightLimit(2.f, false);
+	EXPECT_NEAR(unlimited.energy_balance_rate_sp, 2.f * CONSTANTS_ONE_G * kClimbRate, 1e-4f);
+	EXPECT_NEAR(unlimited.pitch_setpoint, 2.f * kClimbRate / tas, 1e-5f);
+
+	// WHEN the limit is 1 THEN the feedforward is the climb angle
+	const ClimbCommand limited = climbWithHeightWeightLimit(1.f, false);
+	EXPECT_NEAR(limited.energy_balance_rate_sp, CONSTANTS_ONE_G * kClimbRate, 1e-4f);
+	EXPECT_NEAR(limited.pitch_setpoint, kClimbRate / tas, 1e-5f);
+
+	// WHEN the limit is in between THEN the weighting is the limit
+	EXPECT_NEAR(climbWithHeightWeightLimit(1.5f, false).energy_balance_rate_sp, 1.5f * CONSTANTS_ONE_G * kClimbRate, 1e-4f);
+
+	// WHEN the limit is outside [1, 2] THEN it is clamped into it
+	EXPECT_NEAR(climbWithHeightWeightLimit(0.f, false).energy_balance_rate_sp, CONSTANTS_ONE_G * kClimbRate, 1e-4f);
+	EXPECT_NEAR(climbWithHeightWeightLimit(3.f, false).energy_balance_rate_sp, 2.f * CONSTANTS_ONE_G * kClimbRate, 1e-4f);
+
+	// WHEN the airspeed is enabled THEN the limit does not apply, even at a height weighting of 2 (speed weight 0)
+	EXPECT_NEAR(climbWithHeightWeightLimit(1.f, true, 0.f).energy_balance_rate_sp, 2.f * CONSTANTS_ONE_G * kClimbRate,
+		    1e-4f);
 }
