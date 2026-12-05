@@ -158,6 +158,11 @@ subscriptions:
   - topic: /fmu/in/mode_completed
     type: px4_msgs::msg::ModeCompleted
 
+  # Other gliders of a fleet as traffic, from each glider's fleet node (Dyna_soaring, MULTI_GLIDER_PLAN.md Phase 3):
+  # for the log and the ground station. Not a separation backstop: NAV_TRAFF_A_HOR is 500 m at least.
+  - topic: /fmu/in/transponder_report
+    type: px4_msgs::msg::TransponderReport
+
   - topic: /fmu/in/distance_sensor
     type: px4_msgs::msg::DistanceSensor
 
