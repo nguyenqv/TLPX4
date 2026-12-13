@@ -678,16 +678,17 @@ ROTATION_UPWARD_FACING) and a local position. Started on the ground and
 disarmed, it arms and takes off to PERCH_HOVER_ALT; started in the air, it
 climbs from where it is. It climbs at PERCH_CLIMB_VEL until the sensor reads
 PERCH_CREEP_GAP, creeps up at PERCH_CREEP_VEL, and calls contact when the
-reading has gone quiet within 30 mm (the sensor's minimum range) and the climb
-has stopped. On the ceiling it flies attitude and collective-thrust setpoints:
+climb has stopped with the gap reading under 3 mm (or, for a sensor whose
+minimum range is above its height under the top, with the reading gone quiet
+within 30 mm). On the ceiling it flies attitude and collective-thrust setpoints:
 the thrust ramps to PERCH_THR_HOLD and the attitude setpoint follows the
 measured attitude, so the rate integrators do not wind up. After PERCH_HOLD_T
 (or 'release', or when the battery falls to PERCH_BAT_RES or reaches a critical
 warning) it cuts to PERCH_THR_REL, brakes at PERCH_THR_BRAKE, holds
 PERCH_CATCH_GAP below the ceiling and lands. A battery at its reserve on the
 way up stops the climb and lands. Coming off the ceiling unexpectedly while
-perched (the upward sensor reads a gap above 10 mm again, or the vehicle moves
-down faster than 0.3 m/s for 0.1 s) goes straight to the brake and catch.
+perched (the upward sensor reads a gap above 10 mm, or the vehicle moves down
+faster than 0.3 m/s for 0.1 s) goes straight to the brake and catch.
 
 Leaving offboard mode hands the vehicle back at once.
 

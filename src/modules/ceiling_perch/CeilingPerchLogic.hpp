@@ -72,15 +72,19 @@ inline float ease(float x)
 /**
  * Contact with the ceiling while creeping up.
  *
- * An upward sensor below the vehicle's top stops reading before the top
- * touches (its minimum range). Contact is called when the reading has gone
- * quiet after a gap below near_gap and the climb has stopped, or when the
- * climb has stopped for longer within near_gap even if the reading persists.
+ * Contact is called when the climb has stopped (climb speed under
+ * still_speed) and either the gap reads below contact_gap for
+ * contact_still_time, or the reading has gone quiet after a gap below
+ * near_gap for still_time (a sensor whose minimum range is above its height
+ * under the top stops reading just before the top touches), or the vehicle
+ * has stayed within near_gap for still_time_near whatever the sensor reads.
  */
 class ContactDetector
 {
 public:
 	struct Config {
+		float contact_gap{0.003f};   ///< [m] gap read as touching (sensor noise above zero)
+		float contact_still_time{0.1f}; ///< [s] time stopped with the gap below contact_gap
 		float near_gap{0.03f};       ///< [m] last valid gap below which a lost reading means the top is about to touch
 		float still_speed{0.02f};    ///< [m/s] climb speed below which the vehicle counts as stopped
 		float quiet_time{0.1f};      ///< [s] time without a valid reading
@@ -129,7 +133,11 @@ public:
 		const float still_for = std::isfinite(_still_since) ? time - _still_since : 0.f;
 		const bool quiet = near && std::isfinite(_quiet_since) && (time - _quiet_since > _config.quiet_time);
 
-		return (quiet && (still_for > _config.still_time)) || (near && (still_for > _config.still_time_near));
+		const bool touching = gap_valid && (gap < _config.contact_gap);
+
+		return (touching && (still_for > _config.contact_still_time))
+		       || (quiet && (still_for > _config.still_time))
+		       || (near && (still_for > _config.still_time_near));
 	}
 
 	float lastValidGap() const { return _last_valid_gap; }
@@ -144,9 +152,9 @@ private:
 /**
  * Coming off the ceiling unexpectedly while perched.
  *
- * Attached, an upward sensor below the vehicle's top is under its minimum
- * range and reads nothing. Detachment is called when it reads a gap again
- * (above detach_gap), or when the vehicle moves down faster than
+ * Detachment is called when the upward sensor reads a gap above detach_gap
+ * (attached it reads about zero, or nothing if its minimum range is above
+ * its height under the top), or when the vehicle moves down faster than
  * detach_speed for detach_time; either is enough.
  */
 class DetachDetector

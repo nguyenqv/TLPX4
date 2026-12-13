@@ -191,3 +191,45 @@ TEST(CeilingPerchLogic, NoDetachOnABriefDownwardBlip)
 		EXPECT_FALSE(detector.update(t, false, 0.f, speed));
 	}
 }
+
+TEST(CeilingPerchLogic, ContactWhenTheGapReadsZero)
+{
+	// a sensor that reads down to contact (minimum range below its height under the top):
+	// the gap goes to zero, the climb stops, contact 0.1 s later
+	ContactDetector detector;
+	float gap = 0.05f;
+	float t = 0.f;
+	float t_touch = NAN;
+	float t_contact = NAN;
+
+	while (t < 5.f) {
+		const bool touching = gap <= 0.f;
+
+		if (touching && !std::isfinite(t_touch)) {
+			t_touch = t;
+		}
+
+		if (detector.update(t, true, gap, touching ? 0.f : CREEP)) {
+			t_contact = t;
+			break;
+		}
+
+		gap = std::fmax(gap - CREEP * DT, 0.f);
+		t += DT;
+	}
+
+	ASSERT_TRUE(std::isfinite(t_contact));
+	EXPECT_GT(t_contact - t_touch, 0.1f);
+	EXPECT_LT(t_contact - t_touch, 0.13f);
+}
+
+TEST(CeilingPerchLogic, NoDetachWhileAttachedAndReading)
+{
+	// attached with a sensor that reads: about zero gap with noise, no motion
+	DetachDetector detector;
+
+	for (float t = 0.f; t < 10.f; t += DT) {
+		const float noise = 0.002f * std::sin(37.f * t);
+		EXPECT_FALSE(detector.update(t, true, noise, 0.f));
+	}
+}
