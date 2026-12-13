@@ -365,7 +365,8 @@ public:
 			if (leak) {
 				_found = target;
 				_state = State::Done;
-				return std::fmin(target + _config.margin, 1.f);
+				const float held = target + _config.margin;
+				return (held < 1.f) ? held : 1.f;
 			}
 
 			target -= _config.rate * dt;
