@@ -58,6 +58,15 @@ bool GZMixingInterfaceESC::init(const std::string &model_name)
 
 	pthread_mutex_init(&_node_mutex, nullptr);
 
+	// measured rotor speeds for the ESC telemetry, where the motor plugins publish them
+	for (uint8_t i = 0; i < esc_status_s::CONNECTED_ESC_MAX; i++) {
+		std::function<void(const gz::msgs::Double &)> callback = [this, i](const gz::msgs::Double & speed) {
+			measuredSpeedCallback(speed, i);
+		};
+
+		_node.Subscribe("/" + model_name + "/motor_speed/" + std::to_string(i), callback);
+	}
+
 	ScheduleNow();
 
 	return true;
@@ -115,6 +124,14 @@ void GZMixingInterfaceESC::Run()
 	pthread_mutex_unlock(&_node_mutex);
 }
 
+void GZMixingInterfaceESC::measuredSpeedCallback(const gz::msgs::Double &speed, uint8_t index)
+{
+	pthread_mutex_lock(&_node_mutex);
+	_measured_speed[index] = static_cast<float>(speed.data());
+	_measured_speed_timestamp[index] = hrt_absolute_time();
+	pthread_mutex_unlock(&_node_mutex);
+}
+
 void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuators)
 {
 	if (hrt_absolute_time() == 0) {
@@ -127,9 +144,13 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
 	int limited_escs = math::min(actuators.velocity_size(), (int)esc_status_s::CONNECTED_ESC_MAX);
 	esc_status.esc_count = limited_escs;
 
+	const hrt_abstime now = hrt_absolute_time();
+
 	for (int i = 0; i < limited_escs; i++) {
-		esc_status.esc[i].timestamp = hrt_absolute_time();
-		esc_status.esc[i].esc_rpm = actuators.velocity(i);
+		esc_status.esc[i].timestamp = now;
+		// the measured rotor speed where the motor plugin publishes it, else the command
+		const bool measured = (_measured_speed_timestamp[i] != 0) && (now - _measured_speed_timestamp[i] < MEASURED_SPEED_TIMEOUT);
+		esc_status.esc[i].esc_rpm = measured ? static_cast<double>(_measured_speed[i]) : actuators.velocity(i);
 		esc_status.esc[i].esc_temperature = 50.f; // arbitrary, fixed ESC temperature
 		esc_status.esc_online_flags |= 1 << i;
 		esc_status.esc[i].actuator_function = (uint8_t)_mixing_output.outputFunction(i);

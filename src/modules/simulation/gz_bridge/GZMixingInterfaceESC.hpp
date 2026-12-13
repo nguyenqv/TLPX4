@@ -78,6 +78,13 @@ private:
 	void Run() override;
 
 	void motorSpeedCallback(const gz::msgs::Actuators &actuators);
+	void measuredSpeedCallback(const gz::msgs::Double &speed, uint8_t index);
+
+	// Measured rotor speeds, when the motor plugins publish them on /<model>/motor_speed/<index>
+	// (gz.msgs.Double, rad/s); without them the ESC telemetry echoes the command.
+	static constexpr hrt_abstime MEASURED_SPEED_TIMEOUT = 100'000; // [us]
+	float _measured_speed[esc_status_s::CONNECTED_ESC_MAX] {};
+	hrt_abstime _measured_speed_timestamp[esc_status_s::CONNECTED_ESC_MAX] {};
 
 	uint32_t _signed_mask{0};
 
