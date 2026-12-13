@@ -1,0 +1,144 @@
+/****************************************************************************
+ *
+ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ * 3. Neither the name PX4 nor the names of its contributors may be
+ *    used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ *
+ ****************************************************************************/
+
+/**
+ * @file CeilingPerchLogic.hpp
+ *
+ * The parts of the ceiling perch that do not touch uORB: the gap between the
+ * vehicle's top and a flat ceiling from an upward distance reading, and the
+ * contact detector.
+ */
+
+#pragma once
+
+#include <cmath>
+
+namespace ceiling_perch
+{
+
+/**
+ * Vertical gap between the vehicle's top and a flat ceiling.
+ *
+ * @param distance perpendicular distance from the upward sensor's face to the ceiling [m]
+ * @param roll vehicle roll [rad]
+ * @param pitch vehicle pitch [rad]
+ * @param top_above_sensor height of the vehicle's top above the sensor's face [m]
+ * @return gap [m]
+ */
+inline float verticalGap(float distance, float roll, float pitch, float top_above_sensor)
+{
+	return (distance - top_above_sensor) * std::cos(roll) * std::cos(pitch);
+}
+
+/**
+ * Smooth 0 to 1 ramp: half a cosine over x in [0, 1], clamped outside.
+ */
+inline float ease(float x)
+{
+	const float clamped = (x < 0.f) ? 0.f : ((x > 1.f) ? 1.f : x);
+	return 0.5f - 0.5f * std::cos(static_cast<float>(M_PI) * clamped);
+}
+
+/**
+ * Contact with the ceiling while creeping up.
+ *
+ * An upward sensor below the vehicle's top stops reading before the top
+ * touches (its minimum range). Contact is called when the reading has gone
+ * quiet after a gap below near_gap and the climb has stopped, or when the
+ * climb has stopped for longer within near_gap even if the reading persists.
+ */
+class ContactDetector
+{
+public:
+	struct Config {
+		float near_gap{0.03f};       ///< [m] last valid gap below which a lost reading means the top is about to touch
+		float still_speed{0.02f};    ///< [m/s] climb speed below which the vehicle counts as stopped
+		float quiet_time{0.1f};      ///< [s] time without a valid reading
+		float still_time{0.2f};      ///< [s] time stopped, together with a quiet sensor
+		float still_time_near{0.3f}; ///< [s] time stopped within near_gap, sensor still reading
+	};
+
+	ContactDetector() = default;
+	explicit ContactDetector(const Config &config) : _config(config) {}
+
+	void reset()
+	{
+		_last_valid_gap = NAN;
+		_quiet_since = NAN;
+		_still_since = NAN;
+	}
+
+	/**
+	 * @param time [s] monotonic time
+	 * @param gap_valid whether the sensor reading is valid
+	 * @param gap [m] vertical gap (ignored when not valid)
+	 * @param climb_speed [m/s] upward speed estimate
+	 * @return true once contact is detected
+	 */
+	bool update(float time, bool gap_valid, float gap, float climb_speed)
+	{
+		if (gap_valid) {
+			_last_valid_gap = gap;
+			_quiet_since = NAN;
+
+		} else if (!std::isfinite(_quiet_since)) {
+			_quiet_since = time;
+		}
+
+		const bool near = std::isfinite(_last_valid_gap) && (_last_valid_gap < _config.near_gap);
+
+		if (near && (std::fabs(climb_speed) < _config.still_speed)) {
+			if (!std::isfinite(_still_since)) {
+				_still_since = time;
+			}
+
+		} else {
+			_still_since = NAN;
+		}
+
+		const float still_for = std::isfinite(_still_since) ? time - _still_since : 0.f;
+		const bool quiet = near && std::isfinite(_quiet_since) && (time - _quiet_since > _config.quiet_time);
+
+		return (quiet && (still_for > _config.still_time)) || (near && (still_for > _config.still_time_near));
+	}
+
+	float lastValidGap() const { return _last_valid_gap; }
+
+private:
+	Config _config{};
+	float _last_valid_gap{NAN};
+	float _quiet_since{NAN};
+	float _still_since{NAN};
+};
+
+} // namespace ceiling_perch

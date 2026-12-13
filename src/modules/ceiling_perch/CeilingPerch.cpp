@@ -1,0 +1,656 @@
+/****************************************************************************
+ *
+ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ * 3. Neither the name PX4 nor the names of its contributors may be
+ *    used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ *
+ ****************************************************************************/
+
+#include "CeilingPerch.hpp"
+
+#include <cstring>
+
+using namespace ceiling_perch;
+using matrix::Eulerf;
+using matrix::Quatf;
+
+ModuleBase::Descriptor CeilingPerch::desc{task_spawn, custom_command, print_usage};
+
+namespace
+{
+constexpr hrt_abstime LOOP_INTERVAL = 10_ms;    // setpoint stream, as fast as a companion's
+constexpr hrt_abstime SENSOR_TIMEOUT = 300_ms;  // upward distance reading older than this is stale
+constexpr hrt_abstime COMMAND_RETRY = 1_s;      // repeat a mode or arming command not yet in effect
+
+constexpr float ENGAGE_STREAM_TIME = 0.5f;      // [s] setpoints streamed before asking for offboard
+constexpr float ENGAGE_TIMEOUT = 30.f;          // [s]
+constexpr float TAKEOFF_RAMP_TIME = 4.f;        // [s] eased climb to PERCH_HOVER_ALT
+constexpr float TAKEOFF_TIME = 7.f;             // [s] ramp, then settle in hover
+constexpr float CLIMB_RAMP_TIME = 1.f;          // [s] eased start of the climb
+constexpr float CLIMB_TIMEOUT = 30.f;           // [s] no ceiling found
+constexpr float CREEP_TIMEOUT = 15.f;           // [s] no contact
+constexpr float THRUST_RAMP_TIME = 1.f;         // [s] from the thrust at contact to PERCH_THR_HOLD
+// Pinned to the ceiling the vehicle cannot rotate, so an attitude error only winds up the rate
+// integrators (the motors drift apart and kick it at release). After this time the attitude
+// setpoint follows the measured attitude: attitude control idles while perched.
+constexpr float FOLLOW_ATTITUDE_AFTER = 0.3f;   // [s]
+constexpr float CATCH_TIME = 4.f;               // [s] held below the ceiling before landing
+constexpr float CATCH_MIN_GAP = 0.05f;          // [m] gap the first reading after the release must show
+constexpr float LAND_TIMEOUT = 60.f;            // [s]
+
+const char *phaseName(uint8_t phase)
+{
+	switch (phase) {
+	case ceiling_perch_status_s::PHASE_IDLE: return "idle";
+
+	case ceiling_perch_status_s::PHASE_ENGAGE: return "engage";
+
+	case ceiling_perch_status_s::PHASE_TAKEOFF: return "takeoff";
+
+	case ceiling_perch_status_s::PHASE_CLIMB: return "climb";
+
+	case ceiling_perch_status_s::PHASE_CREEP: return "creep";
+
+	case ceiling_perch_status_s::PHASE_PERCHED: return "perched";
+
+	case ceiling_perch_status_s::PHASE_RELEASE: return "release";
+
+	case ceiling_perch_status_s::PHASE_BRAKE: return "brake";
+
+	case ceiling_perch_status_s::PHASE_CATCH: return "catch";
+
+	case ceiling_perch_status_s::PHASE_LAND: return "land";
+
+	case ceiling_perch_status_s::PHASE_DONE: return "done";
+
+	default: return "unknown";
+	}
+}
+} // namespace
+
+CeilingPerch::CeilingPerch() :
+	ModuleParams(nullptr),
+	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers)
+{
+}
+
+CeilingPerch::~CeilingPerch()
+{
+	perf_free(_loop_perf);
+}
+
+bool CeilingPerch::init()
+{
+	ScheduleOnInterval(LOOP_INTERVAL);
+	return true;
+}
+
+bool CeilingPerch::active() const
+{
+	return (_phase != ceiling_perch_status_s::PHASE_IDLE) && (_phase != ceiling_perch_status_s::PHASE_DONE);
+}
+
+void CeilingPerch::Run()
+{
+	if (should_exit()) {
+		ScheduleClear();
+		exit_and_cleanup(desc);
+		return;
+	}
+
+	perf_begin(_loop_perf);
+
+	if (_parameter_update_sub.updated()) {
+		parameter_update_s param_update;
+		_parameter_update_sub.copy(&param_update);
+		updateParams();
+	}
+
+	const hrt_abstime now = hrt_absolute_time();
+	updateSubscriptions(now);
+	handleRequest(now);
+
+	if (active()) {
+		step(now);
+		publishStatus(now);
+	}
+
+	perf_end(_loop_perf);
+}
+
+void CeilingPerch::updateSubscriptions(const hrt_abstime now)
+{
+	_vehicle_status_sub.update(&_vehicle_status);
+	_vehicle_land_detected_sub.update(&_vehicle_land_detected);
+	_vehicle_local_position_sub.update(&_vehicle_local_position);
+	_vehicle_attitude_sub.update(&_vehicle_attitude);
+
+	vehicle_thrust_setpoint_s thrust_setpoint;
+
+	if (_vehicle_thrust_setpoint_sub.update(&thrust_setpoint)) {
+		_collective_thrust = -thrust_setpoint.xyz[2];
+	}
+
+	// the first upward-facing distance sensor with a fresh reading
+	_gap = NAN;
+	_sensor_quality = 0;
+
+	for (int i = 0; i < _distance_sensor_subs.size(); i++) {
+		distance_sensor_s distance_sensor;
+
+		if (!_distance_sensor_subs[i].copy(&distance_sensor)
+		    || (distance_sensor.orientation != distance_sensor_s::ROTATION_UPWARD_FACING)
+		    || (distance_sensor.timestamp > now) || (now - distance_sensor.timestamp > SENSOR_TIMEOUT)) {
+			continue;
+		}
+
+		_sensor_timestamp = distance_sensor.timestamp;
+		const float distance = distance_sensor.current_distance;
+		const bool valid = (distance_sensor.signal_quality != 0) && PX4_ISFINITE(distance)
+				   && (distance >= distance_sensor.min_distance) && (distance <= distance_sensor.max_distance);
+
+		if (valid) {
+			const Eulerf euler(Quatf(_vehicle_attitude.q));
+			_gap = verticalGap(distance, euler.phi(), euler.theta(), _param_perch_top_off.get());
+			_sensor_quality = (distance_sensor.signal_quality < 0) ? 100 : distance_sensor.signal_quality;
+		}
+
+		break;
+	}
+}
+
+void CeilingPerch::handleRequest(const hrt_abstime now)
+{
+	// take the pending request, leaving one that arrives meanwhile for the next cycle
+	int pending = _request.load();
+
+	while ((pending != static_cast<int>(Request::None))
+	       && !_request.compare_exchange(&pending, static_cast<int>(Request::None))) {}
+
+	const Request request = static_cast<Request>(pending);
+	const float z = _vehicle_local_position.z;
+
+	switch (request) {
+	case Request::None:
+		break;
+
+	case Request::Perch:
+		if (active()) {
+			PX4_WARN("already perching (%s)", phaseName(_phase));
+			break;
+		}
+
+		if (!_vehicle_local_position.xy_valid || !_vehicle_local_position.z_valid) {
+			PX4_ERR("no local position, not perching");
+			break;
+		}
+
+		_from_ground = !armed();
+
+		if (!_from_ground && _vehicle_land_detected.landed) {
+			PX4_ERR("armed on the ground: take off first, or disarm to perch from the ground");
+			break;
+		}
+
+		_x_hold = _vehicle_local_position.x;
+		_y_hold = _vehicle_local_position.y;
+		_z_start = z;
+		_yaw_hold = Eulerf(Quatf(_vehicle_attitude.q)).psi();
+		_z_contact = NAN;
+		_z_release = NAN;
+		_z_catch = NAN;
+		_catch_from_sensor = false;
+		_thrust = NAN;
+		_release_requested = false;
+		_contact_detector.reset();
+		enter(ceiling_perch_status_s::PHASE_ENGAGE, now);
+		break;
+
+	case Request::Release:
+		if (_phase == ceiling_perch_status_s::PHASE_PERCHED) {
+			_release_requested = true;
+
+		} else {
+			PX4_WARN("not perched (%s)", phaseName(_phase));
+		}
+
+		break;
+
+	case Request::Abort:
+		switch (_phase) {
+		case ceiling_perch_status_s::PHASE_ENGAGE:
+			stop("aborted", now);
+			break;
+
+		case ceiling_perch_status_s::PHASE_TAKEOFF:
+		case ceiling_perch_status_s::PHASE_CLIMB:
+		case ceiling_perch_status_s::PHASE_CREEP:
+			_z_catch = z;
+			_catch_from_sensor = true; // hold where it is
+			enter(ceiling_perch_status_s::PHASE_CATCH, now);
+			break;
+
+		case ceiling_perch_status_s::PHASE_PERCHED:
+			_release_requested = true;
+			break;
+
+		default:
+			PX4_INFO("nothing to abort (%s)", phaseName(_phase));
+			break;
+		}
+
+		break;
+	}
+}
+
+void CeilingPerch::step(const hrt_abstime now)
+{
+	// the pilot or a failsafe took the vehicle out of offboard: hand it over
+	if ((_phase != ceiling_perch_status_s::PHASE_ENGAGE) && (_phase != ceiling_perch_status_s::PHASE_LAND)
+	    && !inOffboard()) {
+		stop("left offboard mode", now);
+		return;
+	}
+
+	const float t = phaseTime(now);
+	const float z = _vehicle_local_position.z;
+
+	switch (_phase) {
+	case ceiling_perch_status_s::PHASE_ENGAGE:
+		publishPosition(_x_hold, _y_hold, _z_start, now);
+
+		if ((t > ENGAGE_STREAM_TIME) && (now - _last_command > COMMAND_RETRY)) {
+			if (!inOffboard()) {
+				requestNavState(vehicle_status_s::NAVIGATION_STATE_OFFBOARD, now);
+
+			} else if (_from_ground && !armed()) {
+				sendCommand(vehicle_command_s::VEHICLE_CMD_COMPONENT_ARM_DISARM, vehicle_command_s::ARMING_ACTION_ARM, now);
+			}
+		}
+
+		if (inOffboard() && armed()) {
+			enter(_from_ground ? ceiling_perch_status_s::PHASE_TAKEOFF : ceiling_perch_status_s::PHASE_CLIMB, now);
+
+		} else if (t > ENGAGE_TIMEOUT) {
+			stop("offboard or arming refused", now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_TAKEOFF:
+		publishPosition(_x_hold, _y_hold, _z_start - _param_perch_hover_alt.get() * ease(t / TAKEOFF_RAMP_TIME), now);
+
+		if (t > TAKEOFF_TIME) {
+			enter(ceiling_perch_status_s::PHASE_CLIMB, now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_CLIMB:
+		publishClimb(_param_perch_climb_vel.get() * ease(t / CLIMB_RAMP_TIME), now);
+
+		if (PX4_ISFINITE(_gap) && (_gap < _param_perch_creep_gap.get())) {
+			enter(ceiling_perch_status_s::PHASE_CREEP, now);
+
+		} else if (t > CLIMB_TIMEOUT) {
+			PX4_WARN("no ceiling found");
+			_z_catch = z;
+			_catch_from_sensor = true;
+			enter(ceiling_perch_status_s::PHASE_CATCH, now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_CREEP:
+		publishClimb(_param_perch_creep_vel.get(), now);
+
+		if (_contact_detector.update(t, PX4_ISFINITE(_gap), _gap, -_vehicle_local_position.vz)) {
+			_z_contact = z;
+			_thrust_contact = PX4_ISFINITE(_collective_thrust) ? _collective_thrust : _param_perch_thr_hold.get();
+			enter(ceiling_perch_status_s::PHASE_PERCHED, now);
+
+		} else if (t > CREEP_TIMEOUT) {
+			PX4_WARN("no contact");
+			_z_catch = z;
+			enter(ceiling_perch_status_s::PHASE_CATCH, now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_PERCHED: {
+			// on the ceiling there is no height to hold, only a pull to keep above the weight
+			_thrust = _thrust_contact + (_param_perch_thr_hold.get() - _thrust_contact) * ease(t / THRUST_RAMP_TIME);
+			publishAttitude(_thrust, (t > FOLLOW_ATTITUDE_AFTER) ? Quatf(_vehicle_attitude.q) : levelAttitude(), now);
+
+			const float hold_time = _param_perch_hold_t.get();
+
+			if (_release_requested || ((hold_time >= 0.f) && (t > THRUST_RAMP_TIME + hold_time))) {
+				_z_release = z;
+				enter(ceiling_perch_status_s::PHASE_RELEASE, now);
+			}
+		}
+		break;
+
+	case ceiling_perch_status_s::PHASE_RELEASE:
+		_thrust = _param_perch_thr_rel.get();
+		publishAttitude(_thrust, levelAttitude(), now);
+
+		if (t > _param_perch_rel_t.get()) {
+			enter(ceiling_perch_status_s::PHASE_BRAKE, now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_BRAKE:
+		// PX4 holds the last attitude setpoint for a while when the control mode changes: ending
+		// the attitude stream on a near-hover thrust keeps that hold from dropping the vehicle
+		_thrust = _param_perch_thr_brake.get();
+		publishAttitude(_thrust, levelAttitude(), now);
+
+		if (t > _param_perch_brake_t.get()) {
+			_thrust = NAN;
+			// until the upward sensor reads again, below the lower of the contact and release heights
+			_z_catch = math::max(_z_contact, _z_release) + _param_perch_catch_gap.get();
+			enter(ceiling_perch_status_s::PHASE_CATCH, now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_CATCH:
+
+		// the height estimate may have drifted while perched: place the catch by the ceiling itself
+		if (!_catch_from_sensor && PX4_ISFINITE(_gap) && (_gap > CATCH_MIN_GAP)) {
+			_z_catch = z + (_param_perch_catch_gap.get() - _gap);
+			_catch_from_sensor = true;
+		}
+
+		if (!PX4_ISFINITE(_z_catch)) {
+			_z_catch = z;
+		}
+
+		publishPosition(_x_hold, _y_hold, _z_catch, now);
+
+		if (t > CATCH_TIME) {
+			enter(ceiling_perch_status_s::PHASE_LAND, now);
+		}
+
+		break;
+
+	case ceiling_perch_status_s::PHASE_LAND:
+		if ((_vehicle_status.nav_state != vehicle_status_s::NAVIGATION_STATE_AUTO_LAND)
+		    && (now - _last_command > COMMAND_RETRY) && armed()) {
+			requestNavState(vehicle_status_s::NAVIGATION_STATE_AUTO_LAND, now);
+		}
+
+		if (!armed()) {
+			PX4_INFO("landed");
+			enter(ceiling_perch_status_s::PHASE_DONE, now);
+
+		} else if (t > LAND_TIMEOUT) {
+			stop("landing timed out", now);
+		}
+
+		break;
+
+	default:
+		break;
+	}
+}
+
+void CeilingPerch::enter(Phase phase, const hrt_abstime now)
+{
+	_phase = phase;
+	_phase_start = now;
+	_last_command = 0;
+	PX4_INFO("%s", phaseName(phase));
+}
+
+void CeilingPerch::stop(const char *reason, const hrt_abstime now)
+{
+	PX4_WARN("perch stopped: %s", reason);
+	enter(ceiling_perch_status_s::PHASE_DONE, now);
+	publishStatus(now);
+}
+
+void CeilingPerch::publishPosition(float x, float y, float z, const hrt_abstime now)
+{
+	offboard_control_mode_s offboard_control_mode{};
+	offboard_control_mode.position = true;
+	offboard_control_mode.timestamp = now;
+	_offboard_control_mode_pub.publish(offboard_control_mode);
+
+	trajectory_setpoint_s setpoint{};
+	setpoint.position[0] = x;
+	setpoint.position[1] = y;
+	setpoint.position[2] = z;
+
+	for (int i = 0; i < 3; i++) {
+		setpoint.velocity[i] = NAN;
+		setpoint.acceleration[i] = NAN;
+		setpoint.jerk[i] = NAN;
+	}
+
+	setpoint.yaw = _yaw_hold;
+	setpoint.yawspeed = NAN;
+	setpoint.timestamp = now;
+	_trajectory_setpoint_pub.publish(setpoint);
+}
+
+void CeilingPerch::publishClimb(float climb_speed, const hrt_abstime now)
+{
+	offboard_control_mode_s offboard_control_mode{};
+	offboard_control_mode.position = true;
+	offboard_control_mode.velocity = true;
+	offboard_control_mode.timestamp = now;
+	_offboard_control_mode_pub.publish(offboard_control_mode);
+
+	// horizontal position held, vertical speed commanded (NED: up is negative)
+	trajectory_setpoint_s setpoint{};
+	setpoint.position[0] = _x_hold;
+	setpoint.position[1] = _y_hold;
+	setpoint.position[2] = NAN;
+	setpoint.velocity[0] = NAN;
+	setpoint.velocity[1] = NAN;
+	setpoint.velocity[2] = -climb_speed;
+
+	for (int i = 0; i < 3; i++) {
+		setpoint.acceleration[i] = NAN;
+		setpoint.jerk[i] = NAN;
+	}
+
+	setpoint.yaw = _yaw_hold;
+	setpoint.yawspeed = NAN;
+	setpoint.timestamp = now;
+	_trajectory_setpoint_pub.publish(setpoint);
+}
+
+void CeilingPerch::publishAttitude(float thrust, const Quatf &q, const hrt_abstime now)
+{
+	offboard_control_mode_s offboard_control_mode{};
+	offboard_control_mode.attitude = true;
+	offboard_control_mode.timestamp = now;
+	_offboard_control_mode_pub.publish(offboard_control_mode);
+
+	// as the MAVLink receiver: the attitude setpoint is only published in offboard
+	if (inOffboard()) {
+		vehicle_attitude_setpoint_s attitude_setpoint{};
+		q.copyTo(attitude_setpoint.q_d);
+		attitude_setpoint.yaw_sp_move_rate = NAN;
+		attitude_setpoint.thrust_body[0] = 0.f;
+		attitude_setpoint.thrust_body[1] = 0.f;
+		attitude_setpoint.thrust_body[2] = -thrust;
+		attitude_setpoint.timestamp = now;
+		_vehicle_attitude_setpoint_pub.publish(attitude_setpoint);
+	}
+}
+
+void CeilingPerch::publishStatus(const hrt_abstime now)
+{
+	ceiling_perch_status_s status{};
+	status.timestamp_sample = _sensor_timestamp;
+	status.phase = _phase;
+	status.gap = _gap;
+	status.gap_last_valid = _contact_detector.lastValidGap();
+	status.sensor_quality = _sensor_quality;
+	status.thrust = _thrust;
+	status.z_contact = _z_contact;
+	status.timestamp = now;
+	_status_pub.publish(status);
+}
+
+void CeilingPerch::sendCommand(uint32_t command, float param1, const hrt_abstime now)
+{
+	vehicle_command_s vehicle_command{};
+	vehicle_command.command = command;
+	vehicle_command.param1 = param1;
+	vehicle_command.target_system = _vehicle_status.system_id;
+	vehicle_command.target_component = _vehicle_status.component_id;
+	vehicle_command.source_system = _vehicle_status.system_id;
+	vehicle_command.source_component = _vehicle_status.component_id;
+	vehicle_command.from_external = false;
+	vehicle_command.timestamp = now;
+	_vehicle_command_pub.publish(vehicle_command);
+	_last_command = now;
+}
+
+void CeilingPerch::requestNavState(uint8_t nav_state, const hrt_abstime now)
+{
+	sendCommand(vehicle_command_s::VEHICLE_CMD_SET_NAV_STATE, nav_state, now);
+}
+
+int CeilingPerch::task_spawn(int argc, char *argv[])
+{
+	CeilingPerch *instance = new CeilingPerch();
+
+	if (instance) {
+		desc.object.store(instance);
+		desc.task_id = task_id_is_work_queue;
+
+		if (instance->init()) {
+			return PX4_OK;
+		}
+
+	} else {
+		PX4_ERR("alloc failed");
+	}
+
+	delete instance;
+	desc.object.store(nullptr);
+	desc.task_id = -1;
+
+	return PX4_ERROR;
+}
+
+int CeilingPerch::print_status()
+{
+	PX4_INFO("phase: %s", phaseName(_phase));
+	PX4_INFO("upward distance sensor: gap %.3f m, quality %d %%", (double)_gap, _sensor_quality);
+
+	if (PX4_ISFINITE(_thrust)) {
+		PX4_INFO("thrust setpoint: %.3f", (double)_thrust);
+	}
+
+	perf_print_counter(_loop_perf);
+	return 0;
+}
+
+int CeilingPerch::custom_command(int argc, char *argv[])
+{
+	if (!is_running(desc)) {
+		PX4_INFO("not running");
+		return PX4_ERROR;
+	}
+
+	CeilingPerch *instance = get_instance<CeilingPerch>(desc);
+
+	if (argc > 0 && strcmp(argv[0], "perch") == 0) {
+		instance->request(Request::Perch);
+		return PX4_OK;
+	}
+
+	if (argc > 0 && strcmp(argv[0], "release") == 0) {
+		instance->request(Request::Release);
+		return PX4_OK;
+	}
+
+	if (argc > 0 && strcmp(argv[0], "abort") == 0) {
+		instance->request(Request::Abort);
+		return PX4_OK;
+	}
+
+	return print_usage("unknown command");
+}
+
+int CeilingPerch::print_usage(const char *reason)
+{
+	if (reason) {
+		PX4_WARN("%s\n", reason);
+	}
+
+	PRINT_MODULE_DESCRIPTION(
+		R"DESCR_STR(
+### Description
+Perches a multicopter on a flat ceiling and releases it, in offboard mode.
+
+It needs an upward-facing distance sensor (distance_sensor with orientation
+ROTATION_UPWARD_FACING) and a local position. Started on the ground and
+disarmed, it arms and takes off to PERCH_HOVER_ALT; started in the air, it
+climbs from where it is. It climbs at PERCH_CLIMB_VEL until the sensor reads
+PERCH_CREEP_GAP, creeps up at PERCH_CREEP_VEL, and calls contact when the
+reading has gone quiet within 30 mm (the sensor's minimum range) and the climb
+has stopped. On the ceiling it flies attitude and collective-thrust setpoints:
+the thrust ramps to PERCH_THR_HOLD and the attitude setpoint follows the
+measured attitude, so the rate integrators do not wind up. After PERCH_HOLD_T
+(or 'release') it cuts to PERCH_THR_REL, brakes at PERCH_THR_BRAKE, holds
+PERCH_CATCH_GAP below the ceiling and lands.
+
+Leaving offboard mode hands the vehicle back at once.
+
+The ceiling_perch_status topic logs the phase, gap and thrust.
+
+### Examples
+```
+ceiling_perch start
+ceiling_perch perch
+```
+)DESCR_STR");
+
+	PRINT_MODULE_USAGE_NAME("ceiling_perch", "controller");
+	PRINT_MODULE_USAGE_COMMAND("start");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("perch", "Fly a perch: from the ground (disarmed) or from the air");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("release", "Let go of the ceiling now");
+	PRINT_MODULE_USAGE_COMMAND_DESCR("abort", "Stop the climb and hold, or let go when perched");
+	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
+
+	return 0;
+}
+
+extern "C" __EXPORT int ceiling_perch_main(int argc, char *argv[])
+{
+	return ModuleBase::main(CeilingPerch::desc, argc, argv);
+}

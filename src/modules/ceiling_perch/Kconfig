@@ -1,0 +1,12 @@
+menuconfig MODULES_CEILING_PERCH
+	bool "ceiling_perch"
+	default n
+	---help---
+		Enable support for ceiling_perch: perch a multicopter on a flat ceiling in offboard mode
+
+menuconfig USER_CEILING_PERCH
+	bool "ceiling_perch running as userspace module"
+	default y
+	depends on BOARD_PROTECTED && MODULES_CEILING_PERCH
+	---help---
+		Put ceiling_perch in userspace memory

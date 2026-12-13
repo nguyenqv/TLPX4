@@ -1,0 +1,27 @@
+# Ceiling perch status
+#
+# Published by the ceiling_perch module while it flies a perch: phase, the gap
+# between the vehicle's top and the ceiling from the upward distance sensor,
+# and the collective thrust it commands while hanging on the ceiling.
+
+uint64 timestamp # [us] Time since system start
+uint64 timestamp_sample # [us] Time of the upward distance reading the gap comes from
+
+uint8 phase # Perch phase
+uint8 PHASE_IDLE = 0 # Not flying a perch
+uint8 PHASE_ENGAGE = 1 # Streaming setpoints, waiting for offboard (and arming when started on the ground)
+uint8 PHASE_TAKEOFF = 2 # Taking off to PERCH_HOVER_ALT
+uint8 PHASE_CLIMB = 3 # Climbing at PERCH_CLIMB_VEL until the gap reads PERCH_CREEP_GAP
+uint8 PHASE_CREEP = 4 # Creeping up at PERCH_CREEP_VEL until contact
+uint8 PHASE_PERCHED = 5 # On the ceiling, attitude and thrust setpoints
+uint8 PHASE_RELEASE = 6 # Thrust below the holding thrust to let go
+uint8 PHASE_BRAKE = 7 # Near-hover thrust before position control takes over
+uint8 PHASE_CATCH = 8 # Holding PERCH_CATCH_GAP below the ceiling
+uint8 PHASE_LAND = 9 # Landing
+uint8 PHASE_DONE = 10 # Finished or stopped
+
+float32 gap # [m] [@invalid NaN] Gap between the top of the vehicle and the ceiling, from the upward distance sensor
+float32 gap_last_valid # [m] [@invalid NaN] Last valid gap
+uint8 sensor_quality # [%] Signal quality of the upward distance sensor (0: invalid)
+float32 thrust # [-] [@invalid NaN] Collective thrust setpoint while on attitude setpoints
+float32 z_contact # [m] [@invalid NaN] Local position z (NED) when contact was called
