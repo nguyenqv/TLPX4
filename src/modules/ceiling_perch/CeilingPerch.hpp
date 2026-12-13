@@ -62,6 +62,7 @@
 #include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/distance_sensor.h>
 #include <uORB/topics/esc_status.h>
+#include <uORB/topics/failsafe_flags.h>
 #include <uORB/topics/offboard_control_mode.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/trajectory_setpoint.h>
@@ -118,6 +119,7 @@ private:
 
 	void publishPosition(float x, float y, float z, const hrt_abstime now);
 	void publishClimb(float climb_speed, const hrt_abstime now);
+	void publishHeight(float z, const hrt_abstime now);
 	void publishAttitude(float thrust, const matrix::Quatf &q, const hrt_abstime now);
 	void publishStatus(const hrt_abstime now);
 	void sendCommand(uint32_t command, float param1, const hrt_abstime now);
@@ -140,6 +142,7 @@ private:
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 	uORB::Subscription _battery_status_sub{ORB_ID(battery_status)};
 	uORB::Subscription _esc_status_sub{ORB_ID(esc_status)};
+	uORB::Subscription _failsafe_flags_sub{ORB_ID(failsafe_flags)};
 	uORB::SubscriptionMultiArray<distance_sensor_s> _distance_sensor_subs{ORB_ID::distance_sensor};
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
@@ -153,6 +156,8 @@ private:
 	vehicle_status_s _vehicle_status{};
 	float _collective_thrust{NAN};    ///< latest collective thrust setpoint, from vehicle_thrust_setpoint
 	float _battery_remaining{-1.f};   ///< remaining charge of the battery, -1 when unknown
+	bool _local_position_invalid{false}; ///< commander finds the horizontal position too uncertain for position modes
+	bool _catch_on_velocity{false};   ///< the catch holds zero horizontal velocity instead of a position
 	float _rotor_speed{NAN};          ///< mean ESC rotor speed (ESC telemetry units), NaN without fresh telemetry
 	hrt_abstime _esc_timestamp{0};
 

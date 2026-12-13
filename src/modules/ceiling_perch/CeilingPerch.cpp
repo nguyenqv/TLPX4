@@ -208,6 +208,12 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 		_rotor_speed = NAN;
 	}
 
+	failsafe_flags_s failsafe_flags;
+
+	if (_failsafe_flags_sub.update(&failsafe_flags)) {
+		_local_position_invalid = failsafe_flags.local_position_invalid;
+	}
+
 	vehicle_thrust_setpoint_s thrust_setpoint;
 
 	if (_vehicle_thrust_setpoint_sub.update(&thrust_setpoint)) {
@@ -288,6 +294,7 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_z_release = NAN;
 		_z_catch = NAN;
 		_catch_from_sensor = false;
+		_catch_on_velocity = false;
 		_thrust = NAN;
 		_release_requested = false;
 		_release_reason = ceiling_perch_status_s::RELEASE_NONE;
@@ -742,7 +749,20 @@ void CeilingPerch::step(const hrt_abstime now)
 			_z_catch = z;
 		}
 
-		publishPosition(_x_hold, _y_hold, _z_catch, now);
+		// Flow measures velocity, not position: over a long perch the horizontal position's uncertainty
+		// grows past what position control accepts, though the vehicle has not moved. Then hold zero
+		// horizontal velocity and the height (offboard velocity control needs only a valid velocity).
+		if (_local_position_invalid && !_catch_on_velocity) {
+			_catch_on_velocity = true;
+			PX4_WARN("horizontal position too uncertain for position control: catching on velocity");
+		}
+
+		if (_catch_on_velocity) {
+			publishHeight(_z_catch, now);
+
+		} else {
+			publishPosition(_x_hold, _y_hold, _z_catch, now);
+		}
 
 		if (t > CATCH_TIME) {
 			enter(ceiling_perch_status_s::PHASE_LAND, now);
@@ -828,6 +848,33 @@ void CeilingPerch::publishClimb(float climb_speed, const hrt_abstime now)
 	setpoint.velocity[0] = NAN;
 	setpoint.velocity[1] = NAN;
 	setpoint.velocity[2] = -climb_speed;
+
+	for (int i = 0; i < 3; i++) {
+		setpoint.acceleration[i] = NAN;
+		setpoint.jerk[i] = NAN;
+	}
+
+	setpoint.yaw = _yaw_hold;
+	setpoint.yawspeed = NAN;
+	setpoint.timestamp = now;
+	_trajectory_setpoint_pub.publish(setpoint);
+}
+
+void CeilingPerch::publishHeight(float z, const hrt_abstime now)
+{
+	offboard_control_mode_s offboard_control_mode{};
+	offboard_control_mode.velocity = true;
+	offboard_control_mode.timestamp = now;
+	_offboard_control_mode_pub.publish(offboard_control_mode);
+
+	// zero horizontal velocity, height held on position (the altitude controller stays on in offboard velocity)
+	trajectory_setpoint_s setpoint{};
+	setpoint.position[0] = NAN;
+	setpoint.position[1] = NAN;
+	setpoint.position[2] = z;
+	setpoint.velocity[0] = 0.f;
+	setpoint.velocity[1] = 0.f;
+	setpoint.velocity[2] = NAN;
 
 	for (int i = 0; i < 3; i++) {
 		setpoint.acceleration[i] = NAN;
@@ -1015,7 +1062,10 @@ carries more torque), tops the thrust up until it seals again. With
 PERCH_SPD_PROBE it then lowers the held speed until the seal first leaks and
 holds PERCH_SPD_MARGIN above that. In the brake it measures the thrust that
 turns the rotors at the climb's speed (hover), from which the hover thrust
-estimator restarts after the perch.
+estimator restarts after the perch. If the horizontal position has become too
+uncertain for position control by then (flow measures velocity only, and its
+uncertainty grows over a long perch), the catch holds zero horizontal velocity
+and the height instead.
 
 Leaving offboard mode hands the vehicle back at once.
 
