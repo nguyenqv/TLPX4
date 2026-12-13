@@ -25,3 +25,10 @@ float32 gap_last_valid # [m] [@invalid NaN] Last valid gap
 uint8 sensor_quality # [%] Signal quality of the upward distance sensor (0: invalid)
 float32 thrust # [-] [@invalid NaN] Collective thrust setpoint while on attitude setpoints
 float32 z_contact # [m] [@invalid NaN] Local position z (NED) when contact was called
+float32 battery_remaining # [@range 0,1] [@invalid -1] Remaining battery charge the module acts on
+
+uint8 release_reason # Why the vehicle left the ceiling or stopped climbing
+uint8 RELEASE_NONE = 0 # Not released
+uint8 RELEASE_TIME = 1 # PERCH_HOLD_T elapsed
+uint8 RELEASE_COMMAND = 2 # 'release' or 'abort' command
+uint8 RELEASE_BATTERY = 3 # Battery at PERCH_BAT_RES or critical

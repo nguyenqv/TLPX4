@@ -150,6 +150,15 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 	_vehicle_local_position_sub.update(&_vehicle_local_position);
 	_vehicle_attitude_sub.update(&_vehicle_attitude);
 
+	battery_status_s battery_status;
+
+	if (_battery_status_sub.update(&battery_status) && battery_status.connected) {
+		_battery_remaining = battery_status.remaining;
+		const float reserve = _param_perch_bat_res.get();
+		_battery_low = ((reserve > 0.f) && (_battery_remaining >= 0.f) && (_battery_remaining <= reserve))
+			       || (battery_status.warning >= battery_status_s::WARNING_CRITICAL);
+	}
+
 	vehicle_thrust_setpoint_s thrust_setpoint;
 
 	if (_vehicle_thrust_setpoint_sub.update(&thrust_setpoint)) {
@@ -210,6 +219,11 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 			break;
 		}
 
+		if (_battery_low) {
+			PX4_ERR("battery at its reserve (%.0f %%), not perching", (double)(100.f * _battery_remaining));
+			break;
+		}
+
 		_from_ground = !armed();
 
 		if (!_from_ground && _vehicle_land_detected.landed) {
@@ -227,6 +241,7 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_catch_from_sensor = false;
 		_thrust = NAN;
 		_release_requested = false;
+		_release_reason = ceiling_perch_status_s::RELEASE_NONE;
 		_contact_detector.reset();
 		enter(ceiling_perch_status_s::PHASE_ENGAGE, now);
 		break;
@@ -252,6 +267,7 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		case ceiling_perch_status_s::PHASE_CREEP:
 			_z_catch = z;
 			_catch_from_sensor = true; // hold where it is
+			_release_reason = ceiling_perch_status_s::RELEASE_COMMAND;
 			enter(ceiling_perch_status_s::PHASE_CATCH, now);
 			break;
 
@@ -279,6 +295,17 @@ void CeilingPerch::step(const hrt_abstime now)
 
 	const float t = phaseTime(now);
 	const float z = _vehicle_local_position.z;
+
+	// battery at its reserve on the way up: hold where it is, then land
+	if (_battery_low && ((_phase == ceiling_perch_status_s::PHASE_TAKEOFF) || (_phase == ceiling_perch_status_s::PHASE_CLIMB)
+			     || (_phase == ceiling_perch_status_s::PHASE_CREEP))) {
+		PX4_WARN("battery at its reserve (%.0f %%), landing", (double)(100.f * _battery_remaining));
+		_z_catch = z;
+		_catch_from_sensor = true;
+		_release_reason = ceiling_perch_status_s::RELEASE_BATTERY;
+		enter(ceiling_perch_status_s::PHASE_CATCH, now);
+		return;
+	}
 
 	switch (_phase) {
 	case ceiling_perch_status_s::PHASE_ENGAGE:
@@ -349,7 +376,19 @@ void CeilingPerch::step(const hrt_abstime now)
 
 			const float hold_time = _param_perch_hold_t.get();
 
-			if (_release_requested || ((hold_time >= 0.f) && (t > THRUST_RAMP_TIME + hold_time))) {
+			if (_battery_low) {
+				_release_reason = ceiling_perch_status_s::RELEASE_BATTERY;
+				PX4_WARN("battery at its reserve (%.0f %%), letting go after %.0f s",
+					 (double)(100.f * _battery_remaining), (double)t);
+
+			} else if (_release_requested) {
+				_release_reason = ceiling_perch_status_s::RELEASE_COMMAND;
+
+			} else if ((hold_time >= 0.f) && (t > THRUST_RAMP_TIME + hold_time)) {
+				_release_reason = ceiling_perch_status_s::RELEASE_TIME;
+			}
+
+			if (_release_reason != ceiling_perch_status_s::RELEASE_NONE) {
 				_z_release = z;
 				enter(ceiling_perch_status_s::PHASE_RELEASE, now);
 			}
@@ -519,6 +558,8 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 	status.sensor_quality = _sensor_quality;
 	status.thrust = _thrust;
 	status.z_contact = _z_contact;
+	status.battery_remaining = _battery_remaining;
+	status.release_reason = _release_reason;
 	status.timestamp = now;
 	_status_pub.publish(status);
 }
@@ -570,6 +611,8 @@ int CeilingPerch::print_status()
 {
 	PX4_INFO("phase: %s", phaseName(_phase));
 	PX4_INFO("upward distance sensor: gap %.3f m, quality %d %%", (double)_gap, _sensor_quality);
+	PX4_INFO("battery: %.0f %% remaining, reserve %.0f %%", (double)(100.f * _battery_remaining),
+		 (double)(100.f * _param_perch_bat_res.get()));
 
 	if (PX4_ISFINITE(_thrust)) {
 		PX4_INFO("thrust setpoint: %.3f", (double)_thrust);
@@ -626,8 +669,10 @@ reading has gone quiet within 30 mm (the sensor's minimum range) and the climb
 has stopped. On the ceiling it flies attitude and collective-thrust setpoints:
 the thrust ramps to PERCH_THR_HOLD and the attitude setpoint follows the
 measured attitude, so the rate integrators do not wind up. After PERCH_HOLD_T
-(or 'release') it cuts to PERCH_THR_REL, brakes at PERCH_THR_BRAKE, holds
-PERCH_CATCH_GAP below the ceiling and lands.
+(or 'release', or when the battery falls to PERCH_BAT_RES or reaches a critical
+warning) it cuts to PERCH_THR_REL, brakes at PERCH_THR_BRAKE, holds
+PERCH_CATCH_GAP below the ceiling and lands. A battery at its reserve on the
+way up stops the climb and lands.
 
 Leaving offboard mode hands the vehicle back at once.
 

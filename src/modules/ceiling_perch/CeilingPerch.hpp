@@ -58,6 +58,7 @@
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
 #include <uORB/SubscriptionMultiArray.hpp>
+#include <uORB/topics/battery_status.h>
 #include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/distance_sensor.h>
 #include <uORB/topics/offboard_control_mode.h>
@@ -136,6 +137,7 @@ private:
 
 	// Subscriptions
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
+	uORB::Subscription _battery_status_sub{ORB_ID(battery_status)};
 	uORB::SubscriptionMultiArray<distance_sensor_s> _distance_sensor_subs{ORB_ID::distance_sensor};
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
@@ -148,6 +150,9 @@ private:
 	vehicle_local_position_s _vehicle_local_position{};
 	vehicle_status_s _vehicle_status{};
 	float _collective_thrust{NAN};    ///< latest collective thrust setpoint, from vehicle_thrust_setpoint
+	float _battery_remaining{-1.f};   ///< remaining charge of the battery, -1 when unknown
+	bool _battery_low{false};         ///< at PERCH_BAT_RES or critical
+	uint8_t _release_reason{ceiling_perch_status_s::RELEASE_NONE};
 
 	// upward distance sensor
 	float _gap{NAN};                  ///< [m] vertical gap from the latest valid reading, NaN when invalid
@@ -160,7 +165,7 @@ private:
 	hrt_abstime _phase_start{0};
 	hrt_abstime _last_command{0};
 	bool _from_ground{false};         ///< started disarmed on the ground: arm, take off, land
-	bool _release_requested{false};
+	bool _release_requested{false};   ///< 'release' or 'abort' while perched
 
 	float _x_hold{0.f};
 	float _y_hold{0.f};
@@ -189,6 +194,7 @@ private:
 		(ParamFloat<px4::params::PERCH_REL_T>) _param_perch_rel_t,
 		(ParamFloat<px4::params::PERCH_THR_BRAKE>) _param_perch_thr_brake,
 		(ParamFloat<px4::params::PERCH_BRAKE_T>) _param_perch_brake_t,
-		(ParamFloat<px4::params::PERCH_CATCH_GAP>) _param_perch_catch_gap
+		(ParamFloat<px4::params::PERCH_CATCH_GAP>) _param_perch_catch_gap,
+		(ParamFloat<px4::params::PERCH_BAT_RES>) _param_perch_bat_res
 	)
 };

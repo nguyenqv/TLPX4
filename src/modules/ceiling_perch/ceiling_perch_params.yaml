@@ -131,3 +131,14 @@ parameters:
       decimal: 2
       increment: 0.05
       unit: m
+    PERCH_BAT_RES:
+      description:
+        short: Battery reserve for leaving the ceiling
+        long: Remaining battery charge at which the vehicle lets go of the ceiling (or stops climbing to it) and lands, keeping enough to release, catch and land. A critical battery warning does the same. A perch does not start below it. Set to 0 to act on the critical warning only.
+      type: float
+      default: 0.15
+      min: 0.0
+      max: 0.9
+      decimal: 2
+      increment: 0.01
+      unit: norm
