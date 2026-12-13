@@ -32,3 +32,4 @@ uint8 RELEASE_NONE = 0 # Not released
 uint8 RELEASE_TIME = 1 # PERCH_HOLD_T elapsed
 uint8 RELEASE_COMMAND = 2 # 'release' or 'abort' command
 uint8 RELEASE_BATTERY = 3 # Battery at PERCH_BAT_RES or critical
+uint8 RELEASE_DETACHED = 4 # Came off the ceiling unexpectedly while perched

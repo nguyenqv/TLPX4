@@ -146,3 +146,48 @@ TEST(CeilingPerchLogic, ResetForgetsTheLastGap)
 		EXPECT_FALSE(detector.update(t, false, 0.f, 0.f));
 	}
 }
+
+TEST(CeilingPerchLogic, DetachNotWhileAttached)
+{
+	// on the ceiling: no reading, no motion
+	DetachDetector detector;
+
+	for (float t = 0.f; t < 10.f; t += DT) {
+		EXPECT_FALSE(detector.update(t, false, 0.f, 0.f));
+	}
+}
+
+TEST(CeilingPerchLogic, DetachWhenTheSensorReadsAGap)
+{
+	DetachDetector detector;
+	EXPECT_FALSE(detector.update(0.f, true, 0.008f, 0.f)); // within the threshold: noise near the minimum range
+	EXPECT_TRUE(detector.update(DT, true, 0.012f, 0.f));
+}
+
+TEST(CeilingPerchLogic, DetachWhenFallingLongEnough)
+{
+	// falling at 0.4 m/s with no reading: called after 0.1 s, not before
+	DetachDetector detector;
+	float t_detach = NAN;
+
+	for (float t = 0.f; t < 1.f; t += DT) {
+		if (detector.update(t, false, 0.f, 0.4f)) {
+			t_detach = t;
+			break;
+		}
+	}
+
+	ASSERT_TRUE(std::isfinite(t_detach));
+	EXPECT_NEAR(t_detach, 0.1f, 0.015f);
+}
+
+TEST(CeilingPerchLogic, NoDetachOnABriefDownwardBlip)
+{
+	// a 50 ms downward spike in the speed estimate is not a fall
+	DetachDetector detector;
+
+	for (float t = 0.f; t < 1.f; t += DT) {
+		const float speed = (t > 0.5f && t < 0.55f) ? 0.5f : 0.f;
+		EXPECT_FALSE(detector.update(t, false, 0.f, speed));
+	}
+}

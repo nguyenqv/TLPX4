@@ -179,6 +179,7 @@ private:
 	float _thrust{NAN};               ///< collective thrust setpoint while on attitude setpoints
 
 	ceiling_perch::ContactDetector _contact_detector{};
+	ceiling_perch::DetachDetector _detach_detector{};
 
 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
 

@@ -36,7 +36,7 @@
  *
  * The parts of the ceiling perch that do not touch uORB: the gap between the
  * vehicle's top and a flat ceiling from an upward distance reading, and the
- * contact detector.
+ * contact and detachment detectors.
  */
 
 #pragma once
@@ -139,6 +139,55 @@ private:
 	float _last_valid_gap{NAN};
 	float _quiet_since{NAN};
 	float _still_since{NAN};
+};
+
+/**
+ * Coming off the ceiling unexpectedly while perched.
+ *
+ * Attached, an upward sensor below the vehicle's top is under its minimum
+ * range and reads nothing. Detachment is called when it reads a gap again
+ * (above detach_gap), or when the vehicle moves down faster than
+ * detach_speed for detach_time; either is enough.
+ */
+class DetachDetector
+{
+public:
+	struct Config {
+		float detach_gap{0.01f};   ///< [m] valid gap that means the top has left the ceiling
+		float detach_speed{0.3f};  ///< [m/s] downward speed that means the vehicle is falling
+		float detach_time{0.1f};   ///< [s] time the downward speed must last
+	};
+
+	DetachDetector() = default;
+	explicit DetachDetector(const Config &config) : _config(config) {}
+
+	void reset() { _falling_since = NAN; }
+
+	/**
+	 * @param time [s] monotonic time
+	 * @param gap_valid whether the upward sensor reading is valid
+	 * @param gap [m] vertical gap (ignored when not valid)
+	 * @param down_speed [m/s] downward speed estimate
+	 * @return true once detachment is detected
+	 */
+	bool update(float time, bool gap_valid, float gap, float down_speed)
+	{
+		if (down_speed > _config.detach_speed) {
+			if (!std::isfinite(_falling_since)) {
+				_falling_since = time;
+			}
+
+		} else {
+			_falling_since = NAN;
+		}
+
+		const bool falling = std::isfinite(_falling_since) && (time - _falling_since >= _config.detach_time);
+		return (gap_valid && (gap > _config.detach_gap)) || falling;
+	}
+
+private:
+	Config _config{};
+	float _falling_since{NAN};
 };
 
 } // namespace ceiling_perch

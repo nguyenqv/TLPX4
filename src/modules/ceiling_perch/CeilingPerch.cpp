@@ -359,6 +359,7 @@ void CeilingPerch::step(const hrt_abstime now)
 		if (_contact_detector.update(t, PX4_ISFINITE(_gap), _gap, -_vehicle_local_position.vz)) {
 			_z_contact = z;
 			_thrust_contact = PX4_ISFINITE(_collective_thrust) ? _collective_thrust : _param_perch_thr_hold.get();
+			_detach_detector.reset();
 			enter(ceiling_perch_status_s::PHASE_PERCHED, now);
 
 		} else if (t > CREEP_TIMEOUT) {
@@ -373,6 +374,18 @@ void CeilingPerch::step(const hrt_abstime now)
 			// on the ceiling there is no height to hold, only a pull to keep above the weight
 			_thrust = _thrust_contact + (_param_perch_thr_hold.get() - _thrust_contact) * ease(t / THRUST_RAMP_TIME);
 			publishAttitude(_thrust, (t > FOLLOW_ATTITUDE_AFTER) ? Quatf(_vehicle_attitude.q) : levelAttitude(), now);
+
+			// came off the ceiling (a bump, too little thrust): it is already falling, so skip the
+			// release and brake at once, then catch and land as after a release
+			if ((t > FOLLOW_ATTITUDE_AFTER)
+			    && _detach_detector.update(t, PX4_ISFINITE(_gap), _gap, _vehicle_local_position.vz)) {
+				PX4_WARN("detached from the ceiling after %.1f s (gap %.3f m, down %.2f m/s), catching",
+					 (double)t, (double)_gap, (double)_vehicle_local_position.vz);
+				_release_reason = ceiling_perch_status_s::RELEASE_DETACHED;
+				_z_release = z;
+				enter(ceiling_perch_status_s::PHASE_BRAKE, now);
+				break;
+			}
 
 			const float hold_time = _param_perch_hold_t.get();
 
@@ -672,7 +685,9 @@ measured attitude, so the rate integrators do not wind up. After PERCH_HOLD_T
 (or 'release', or when the battery falls to PERCH_BAT_RES or reaches a critical
 warning) it cuts to PERCH_THR_REL, brakes at PERCH_THR_BRAKE, holds
 PERCH_CATCH_GAP below the ceiling and lands. A battery at its reserve on the
-way up stops the climb and lands.
+way up stops the climb and lands. Coming off the ceiling unexpectedly while
+perched (the upward sensor reads a gap above 10 mm again, or the vehicle moves
+down faster than 0.3 m/s for 0.1 s) goes straight to the brake and catch.
 
 Leaving offboard mode hands the vehicle back at once.
 
