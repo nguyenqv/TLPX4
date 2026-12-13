@@ -26,6 +26,10 @@ uint8 sensor_quality # [%] Signal quality of the upward distance sensor (0: inva
 float32 thrust # [-] [@invalid NaN] Collective thrust setpoint while on attitude setpoints
 float32 z_contact # [m] [@invalid NaN] Local position z (NED) when contact was called
 float32 battery_remaining # [@range 0,1] [@invalid -1] Remaining battery charge the module acts on
+float32 rotor_speed_ratio # [-] [@invalid NaN] Mean ESC rotor speed over the speed measured in the climb
+float32 rotor_speed_target # [-] [@invalid NaN] Rotor speed held on the ceiling, as that ratio (NaN: open-loop thrust)
+uint16 topups # [-] Thrust top-ups on the ceiling, after the gap began to open
+bool topup_active # A thrust top-up is on until the gap closes again
 
 uint8 release_reason # Why the vehicle left the ceiling or stopped climbing
 uint8 RELEASE_NONE = 0 # Not released

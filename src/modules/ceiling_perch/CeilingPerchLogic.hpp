@@ -171,6 +171,9 @@ public:
 
 	void reset() { _falling_since = NAN; }
 
+	/** Change the gap that means the top has left the ceiling (e.g. wider while a top-up pulls it back). */
+	void setDetachGap(float detach_gap) { _config.detach_gap = detach_gap; }
+
 	/**
 	 * @param time [s] monotonic time
 	 * @param gap_valid whether the upward sensor reading is valid

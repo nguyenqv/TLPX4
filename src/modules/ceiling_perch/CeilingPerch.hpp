@@ -61,6 +61,7 @@
 #include <uORB/topics/battery_status.h>
 #include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/distance_sensor.h>
+#include <uORB/topics/esc_status.h>
 #include <uORB/topics/offboard_control_mode.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/trajectory_setpoint.h>
@@ -138,6 +139,7 @@ private:
 	// Subscriptions
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 	uORB::Subscription _battery_status_sub{ORB_ID(battery_status)};
+	uORB::Subscription _esc_status_sub{ORB_ID(esc_status)};
 	uORB::SubscriptionMultiArray<distance_sensor_s> _distance_sensor_subs{ORB_ID::distance_sensor};
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
@@ -151,6 +153,23 @@ private:
 	vehicle_status_s _vehicle_status{};
 	float _collective_thrust{NAN};    ///< latest collective thrust setpoint, from vehicle_thrust_setpoint
 	float _battery_remaining{-1.f};   ///< remaining charge of the battery, -1 when unknown
+	float _rotor_speed{NAN};          ///< mean ESC rotor speed (ESC telemetry units), NaN without fresh telemetry
+	hrt_abstime _esc_timestamp{0};
+
+	// rotor speed hold and thrust top-up while perched
+	float _climb_speed_sum{0.f};      ///< sum of rotor speeds in the steady climb
+	int _climb_speed_count{0};
+	float _speed_reference{NAN};      ///< mean rotor speed in the climb: the "hover" speed the hold is a fraction of
+	float _speed_target{NAN};         ///< rotor speed held, as a fraction of _speed_reference; NaN: open-loop thrust
+	float _hold_integrator{0.f};      ///< thrust from the speed loop's integrator
+	float _speed_contact{NAN};        ///< rotor speed at contact, as a fraction of _speed_reference
+	float _brake_ff{NAN};             ///< brake thrust feed-forward
+	float _perch_thrust_last{NAN};    ///< thrust that held the perch speed last, for the brake feed-forward
+	float _hold_step{0.f};            ///< open-loop thrust added by top-ups
+	bool _topup_active{false};
+	uint16_t _topups{0};
+	float _reseal_since{NAN};         ///< [s] phase time the gap has read closed since
+	hrt_abstime _last_step{0};
 	bool _battery_low{false};         ///< at PERCH_BAT_RES or critical
 	uint8_t _release_reason{ceiling_perch_status_s::RELEASE_NONE};
 
@@ -196,6 +215,8 @@ private:
 		(ParamFloat<px4::params::PERCH_THR_BRAKE>) _param_perch_thr_brake,
 		(ParamFloat<px4::params::PERCH_BRAKE_T>) _param_perch_brake_t,
 		(ParamFloat<px4::params::PERCH_CATCH_GAP>) _param_perch_catch_gap,
-		(ParamFloat<px4::params::PERCH_BAT_RES>) _param_perch_bat_res
+		(ParamFloat<px4::params::PERCH_BAT_RES>) _param_perch_bat_res,
+		(ParamFloat<px4::params::PERCH_SPD_HOLD>) _param_perch_spd_hold,
+		(ParamFloat<px4::params::PERCH_TOPUP_GAP>) _param_perch_topup_gap
 	)
 };

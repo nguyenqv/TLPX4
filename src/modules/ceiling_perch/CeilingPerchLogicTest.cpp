@@ -233,3 +233,14 @@ TEST(CeilingPerchLogic, NoDetachWhileAttachedAndReading)
 		EXPECT_FALSE(detector.update(t, true, noise, 0.f));
 	}
 }
+
+TEST(CeilingPerchLogic, WiderDetachGapWhileRecovering)
+{
+	// a 15 mm gap is a detachment normally, not while a top-up pulls the vehicle back (25 mm then)
+	DetachDetector detector;
+	detector.setDetachGap(0.025f);
+	EXPECT_FALSE(detector.update(0.f, true, 0.015f, -0.1f));
+	EXPECT_TRUE(detector.update(DT, true, 0.03f, 0.f));
+	detector.setDetachGap(0.01f);
+	EXPECT_TRUE(detector.update(2 * DT, true, 0.015f, 0.f));
+}

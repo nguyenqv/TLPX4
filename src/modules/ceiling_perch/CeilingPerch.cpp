@@ -62,6 +62,22 @@ constexpr float FOLLOW_ATTITUDE_AFTER = 0.3f;   // [s]
 constexpr float CATCH_TIME = 4.f;               // [s] held below the ceiling before landing
 constexpr float CATCH_MIN_GAP = 0.05f;          // [m] gap the first reading after the release must show
 constexpr float LAND_TIMEOUT = 60.f;            // [s]
+constexpr hrt_abstime ESC_TIMEOUT = 100_ms;     // ESC telemetry older than this is stale
+// rotor speed hold on the ceiling: thrust from the speed error (fraction of the climb speed); thrust maps
+// on rotor speed with a slope near 1.3 hover fractions per unit, so these give a loop of about 0.4 s
+constexpr float SPEED_KP = 0.3f;                // [thrust per speed fraction]
+constexpr float SPEED_KI = 2.f;                 // [thrust per speed fraction and second]
+constexpr float SPEED_INTEGRATOR_LIMIT = 0.3f;  // [thrust] the most the integrator may add or take away
+// thrust top-up when the gap begins to open while perched
+constexpr float TOPUP_DOWN_SPEED = 0.1f;        // [m/s] downward speed that also triggers it
+constexpr float TOPUP_STEP = 0.02f;             // hold raised per top-up (speed fraction, or thrust open-loop)
+constexpr float RESEAL_GAP = 0.002f;            // [m] gap read as sealed again
+constexpr float RESEAL_TIME = 0.3f;             // [s] time sealed before the top-up ends
+constexpr float DETACH_GAP = 0.01f;             // [m] gap that means the top has left the ceiling
+// While a top-up pulls the vehicle back, the gap (read at the sensor's rate, so late) can pass DETACH_GAP on
+// a slip it recovers; beyond this the ceiling's pull is spent and the top-up cannot win
+constexpr float TOPUP_DETACH_GAP = 0.025f;      // [m]
+constexpr float BRAKE_SPEED = 1.f;              // rotor speed of the brake, as a fraction of the climb's (hover)
 
 const char *phaseName(uint8_t phase)
 {
@@ -159,6 +175,27 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 			       || (battery_status.warning >= battery_status_s::WARNING_CRITICAL);
 	}
 
+	esc_status_s esc_status;
+
+	if (_esc_status_sub.update(&esc_status)) {
+		float sum = 0.f;
+		int count = 0;
+
+		for (int i = 0; i < math::min(static_cast<int>(esc_status.esc_count), static_cast<int>(esc_status_s::CONNECTED_ESC_MAX)); i++) {
+			if (esc_status.esc_online_flags & (1 << i)) {
+				sum += fabsf(static_cast<float>(esc_status.esc[i].esc_rpm));
+				count++;
+			}
+		}
+
+		_rotor_speed = (count > 0) ? sum / count : NAN;
+		_esc_timestamp = esc_status.timestamp;
+	}
+
+	if ((_esc_timestamp == 0) || (now > _esc_timestamp + ESC_TIMEOUT)) {
+		_rotor_speed = NAN;
+	}
+
 	vehicle_thrust_setpoint_s thrust_setpoint;
 
 	if (_vehicle_thrust_setpoint_sub.update(&thrust_setpoint)) {
@@ -242,6 +279,14 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_thrust = NAN;
 		_release_requested = false;
 		_release_reason = ceiling_perch_status_s::RELEASE_NONE;
+		_climb_speed_sum = 0.f;
+		_climb_speed_count = 0;
+		_speed_reference = NAN;
+		_speed_target = NAN;
+		_topups = 0;
+		_topup_active = false;
+		_brake_ff = NAN;
+		_perch_thrust_last = NAN;
 		_contact_detector.reset();
 		enter(ceiling_perch_status_s::PHASE_ENGAGE, now);
 		break;
@@ -341,6 +386,12 @@ void CeilingPerch::step(const hrt_abstime now)
 	case ceiling_perch_status_s::PHASE_CLIMB:
 		publishClimb(_param_perch_climb_vel.get() * ease(t / CLIMB_RAMP_TIME), now);
 
+		// the rotor speed in the steady climb is the reference the hold on the ceiling is a fraction of
+		if ((t > CLIMB_RAMP_TIME) && PX4_ISFINITE(_rotor_speed)) {
+			_climb_speed_sum += _rotor_speed;
+			_climb_speed_count++;
+		}
+
 		if (PX4_ISFINITE(_gap) && (_gap < _param_perch_creep_gap.get())) {
 			enter(ceiling_perch_status_s::PHASE_CREEP, now);
 
@@ -360,6 +411,21 @@ void CeilingPerch::step(const hrt_abstime now)
 			_z_contact = z;
 			_thrust_contact = PX4_ISFINITE(_collective_thrust) ? _collective_thrust : _param_perch_thr_hold.get();
 			_detach_detector.reset();
+			_speed_reference = (_climb_speed_count > 0) ? _climb_speed_sum / _climb_speed_count : NAN;
+			_speed_target = ((_param_perch_spd_hold.get() > 0.f) && PX4_ISFINITE(_speed_reference)) ? _param_perch_spd_hold.get() :
+					NAN;
+
+			if ((_param_perch_spd_hold.get() > 0.f) && !PX4_ISFINITE(_speed_target)) {
+				PX4_WARN("no ESC speed telemetry in the climb: holding PERCH_THR_HOLD open-loop");
+			}
+
+			_speed_contact = (PX4_ISFINITE(_speed_reference) && PX4_ISFINITE(_rotor_speed)) ?
+					 _rotor_speed / _speed_reference : 1.f;
+			// the speed loop runs from contact: start it at the thrust at contact
+			_hold_integrator = math::constrain(_thrust_contact - _param_perch_thr_hold.get(),
+							   -SPEED_INTEGRATOR_LIMIT, SPEED_INTEGRATOR_LIMIT);
+			_hold_step = 0.f;
+			_topup_active = false;
 			enter(ceiling_perch_status_s::PHASE_PERCHED, now);
 
 		} else if (t > CREEP_TIMEOUT) {
@@ -371,12 +437,81 @@ void CeilingPerch::step(const hrt_abstime now)
 		break;
 
 	case ceiling_perch_status_s::PHASE_PERCHED: {
-			// on the ceiling there is no height to hold, only a pull to keep above the weight
-			_thrust = _thrust_contact + (_param_perch_thr_hold.get() - _thrust_contact) * ease(t / THRUST_RAMP_TIME);
+			// on the ceiling there is no height to hold, only a pull to keep above the weight: the thrust ramps to
+			// PERCH_THR_HOLD, then holds the rotor speed at PERCH_SPD_HOLD of the climb's (or that thrust open-loop)
+			const float dt = math::constrain(1e-6f * static_cast<float>(now - _last_step), 0.f, 0.1f);
+			const float hold_ff = _param_perch_thr_hold.get();
+			float hold_thrust;
+
+			if (PX4_ISFINITE(_speed_target) && PX4_ISFINITE(_rotor_speed)) {
+				// the target eases from the speed at contact to the hold over THRUST_RAMP_TIME
+				const float target = _speed_contact + (_speed_target - _speed_contact) * ease(t / THRUST_RAMP_TIME);
+				const float error = target - _rotor_speed / _speed_reference;
+
+				if (!_topup_active) { // the top-up overrides the thrust: do not wind up meanwhile
+					_hold_integrator = math::constrain(_hold_integrator + SPEED_KI * error * dt,
+									   -SPEED_INTEGRATOR_LIMIT, SPEED_INTEGRATOR_LIMIT);
+				}
+
+				hold_thrust = hold_ff + SPEED_KP * error + _hold_integrator;
+
+			} else if (t < THRUST_RAMP_TIME) {
+				hold_thrust = _thrust_contact + (hold_ff - _thrust_contact) * ease(t / THRUST_RAMP_TIME);
+
+			} else {
+				hold_thrust = hold_ff + _hold_step;
+			}
+
+			// the gap beginning to open: top up to the thrust at contact until it seals again, and hold faster
+			const float topup_gap = _param_perch_topup_gap.get();
+
+			if ((topup_gap > 0.f) && (t > FOLLOW_ATTITUDE_AFTER) && !_topup_active
+			    && ((PX4_ISFINITE(_gap) && (_gap > topup_gap)) || (_vehicle_local_position.vz > TOPUP_DOWN_SPEED))) {
+				_topup_active = true;
+				_topups++;
+				_reseal_since = NAN;
+
+				if (PX4_ISFINITE(_speed_target)) {
+					_speed_target = math::min(_speed_target + TOPUP_STEP, 1.f);
+
+				} else {
+					_hold_step += TOPUP_STEP;
+				}
+
+				PX4_WARN("gap opening (%.1f mm, down %.2f m/s): thrust top-up %d", (double)(1000.f * _gap),
+					 (double)_vehicle_local_position.vz, _topups);
+			}
+
+			if (_topup_active) {
+				if (PX4_ISFINITE(_gap) && (_gap < RESEAL_GAP)) {
+					if (!PX4_ISFINITE(_reseal_since)) {
+						_reseal_since = t;
+					}
+
+					if (t - _reseal_since > RESEAL_TIME) {
+						_topup_active = false;
+						PX4_INFO("sealed again");
+					}
+
+				} else {
+					_reseal_since = NAN;
+				}
+
+				hold_thrust = math::max(hold_thrust, _thrust_contact);
+			}
+
+			_thrust = math::constrain(hold_thrust, 0.f, 1.f);
+
+			if (!_topup_active) {
+				_perch_thrust_last = _thrust;
+			}
+
 			publishAttitude(_thrust, (t > FOLLOW_ATTITUDE_AFTER) ? Quatf(_vehicle_attitude.q) : levelAttitude(), now);
 
 			// came off the ceiling (a bump, too little thrust): it is already falling, so skip the
 			// release and brake at once, then catch and land as after a release
+			_detach_detector.setDetachGap(_topup_active ? TOPUP_DETACH_GAP : DETACH_GAP);
+
 			if ((t > FOLLOW_ATTITUDE_AFTER)
 			    && _detach_detector.update(t, PX4_ISFINITE(_gap), _gap, _vehicle_local_position.vz)) {
 				PX4_WARN("detached from the ceiling after %.1f s (gap %.3f m, down %.2f m/s), catching",
@@ -419,9 +554,32 @@ void CeilingPerch::step(const hrt_abstime now)
 		break;
 
 	case ceiling_perch_status_s::PHASE_BRAKE:
+
 		// PX4 holds the last attitude setpoint for a while when the control mode changes: ending
-		// the attitude stream on a near-hover thrust keeps that hold from dropping the vehicle
-		_thrust = _param_perch_thr_brake.get();
+		// the attitude stream on a near-hover thrust keeps that hold from dropping the vehicle. With ESC
+		// telemetry the brake holds the climb's rotor speed (hover) whatever the battery voltage, from the
+		// thrust that held the perch speed scaled to it; without, PERCH_THR_BRAKE.
+		if (!PX4_ISFINITE(_brake_ff)) {
+			_brake_ff = _param_perch_thr_brake.get();
+
+			if (PX4_ISFINITE(_speed_target) && (_speed_target > 0.f) && PX4_ISFINITE(_perch_thrust_last)) {
+				_brake_ff = math::max(_brake_ff, _perch_thrust_last * BRAKE_SPEED / _speed_target);
+			}
+
+			_hold_integrator = 0.f;
+		}
+
+		if (PX4_ISFINITE(_speed_target) && PX4_ISFINITE(_rotor_speed)) {
+			const float dt = math::constrain(1e-6f * static_cast<float>(now - _last_step), 0.f, 0.1f);
+			const float error = BRAKE_SPEED - _rotor_speed / _speed_reference;
+			_hold_integrator = math::constrain(_hold_integrator + SPEED_KI * error * dt,
+							   -SPEED_INTEGRATOR_LIMIT, SPEED_INTEGRATOR_LIMIT);
+			_thrust = math::constrain(_brake_ff + SPEED_KP * error + _hold_integrator, 0.f, 1.f);
+
+		} else {
+			_thrust = _brake_ff;
+		}
+
 		publishAttitude(_thrust, levelAttitude(), now);
 
 		if (t > _param_perch_brake_t.get()) {
@@ -472,6 +630,8 @@ void CeilingPerch::step(const hrt_abstime now)
 	default:
 		break;
 	}
+
+	_last_step = now;
 }
 
 void CeilingPerch::enter(Phase phase, const hrt_abstime now)
@@ -573,6 +733,10 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 	status.z_contact = _z_contact;
 	status.battery_remaining = _battery_remaining;
 	status.release_reason = _release_reason;
+	status.rotor_speed_ratio = PX4_ISFINITE(_speed_reference) ? _rotor_speed / _speed_reference : NAN;
+	status.rotor_speed_target = _speed_target;
+	status.topups = _topups;
+	status.topup_active = _topup_active;
 	status.timestamp = now;
 	_status_pub.publish(status);
 }
