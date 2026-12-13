@@ -158,7 +158,13 @@ private:
 
 	// rotor speed hold and thrust top-up while perched
 	float _climb_speed_sum{0.f};      ///< sum of rotor speeds in the steady climb
+	float _climb_thrust_sum{0.f};     ///< sum of collective thrusts in the steady climb
 	int _climb_speed_count{0};
+	float _climb_thrust{NAN};         ///< mean collective thrust in the steady climb
+	float _unload_sum{0.f};
+	int _unload_count{0};
+	float _unload{NAN};               ///< rotor speed per thrust on the ceiling over that in the climb
+	float _gap_high_since{NAN};       ///< [s] phase time the gap has read above PERCH_TOPUP_GAP since
 	float _speed_reference{NAN};      ///< mean rotor speed in the climb: the "hover" speed the hold is a fraction of
 	float _speed_target{NAN};         ///< rotor speed held, as a fraction of _speed_reference; NaN: open-loop thrust
 	float _hold_integrator{0.f};      ///< thrust from the speed loop's integrator
@@ -168,6 +174,14 @@ private:
 	float _hold_step{0.f};            ///< open-loop thrust added by top-ups
 	bool _topup_active{false};
 	uint16_t _topups{0};
+	float _topup_end{NAN};            ///< [s] phase time the last top-up ended
+	float _target_before_topup{NAN};  ///< speed target before the top-up raised it
+	float _thrust_before_topup{NAN};  ///< thrust that held the perch before the top-up
+	bool _leak_active{false};         ///< the seal monitor sees a leak now
+	uint16_t _seal_leaks{0};          ///< leaks seen from the rotor speed
+	float _hover_thrust_sum{0.f};     ///< brake thrust scaled to the climb's rotor speed, summed over its end
+	int _hover_thrust_count{0};
+	float _hover_thrust{NAN};         ///< thrust that turns the rotors at the climb's speed in free air
 	float _reseal_since{NAN};         ///< [s] phase time the gap has read closed since
 	hrt_abstime _last_step{0};
 	bool _battery_low{false};         ///< at PERCH_BAT_RES or critical
@@ -199,6 +213,8 @@ private:
 
 	ceiling_perch::ContactDetector _contact_detector{};
 	ceiling_perch::DetachDetector _detach_detector{};
+	ceiling_perch::SealMonitor _seal_monitor{};
+	ceiling_perch::SpeedProbe _speed_probe{};
 
 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
 
@@ -217,6 +233,10 @@ private:
 		(ParamFloat<px4::params::PERCH_CATCH_GAP>) _param_perch_catch_gap,
 		(ParamFloat<px4::params::PERCH_BAT_RES>) _param_perch_bat_res,
 		(ParamFloat<px4::params::PERCH_SPD_HOLD>) _param_perch_spd_hold,
-		(ParamFloat<px4::params::PERCH_TOPUP_GAP>) _param_perch_topup_gap
+		(ParamFloat<px4::params::PERCH_TOPUP_GAP>) _param_perch_topup_gap,
+		(ParamFloat<px4::params::PERCH_SEAL_DROP>) _param_perch_seal_drop,
+		(ParamBool<px4::params::PERCH_SPD_PROBE>) _param_perch_spd_probe,
+		(ParamFloat<px4::params::PERCH_SPD_MARGIN>) _param_perch_spd_margin,
+		(ParamFloat<px4::params::PERCH_SPD_MIN>) _param_perch_spd_min
 	)
 };

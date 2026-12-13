@@ -35,8 +35,9 @@
  * @file CeilingPerchLogic.hpp
  *
  * The parts of the ceiling perch that do not touch uORB: the gap between the
- * vehicle's top and a flat ceiling from an upward distance reading, and the
- * contact and detachment detectors.
+ * vehicle's top and a flat ceiling from an upward distance reading, the
+ * contact and detachment detectors, the seal monitor and the holding-speed
+ * probe.
  */
 
 #pragma once
@@ -199,6 +200,200 @@ public:
 private:
 	Config _config{};
 	float _falling_since{NAN};
+};
+
+/**
+ * A leak in the seal on the ceiling, from the rotor speed.
+ *
+ * Sealed, the ceiling unloads the rotors (in the lip-at-ceiling table their
+ * torque is a third of free air), so on a given throttle they turn faster;
+ * as the gap opens the torque climbs steeply (0.57 of free air at 1 mm) and,
+ * on the same throttle, the rotors slow. A leak is called when the measured
+ * speed falls short of the reference by more than drop for leak_time. The
+ * reference is the speed loop's target, or without one (fixed thrust) a slow
+ * average of the measured speed itself. Speeds are fractions of a reference
+ * speed (the climb's).
+ */
+class SealMonitor
+{
+public:
+	struct Config {
+		float drop{0.025f};        ///< shortfall that means a leak (fraction of the reference speed); <= 0: off
+		float leak_time{0.02f};    ///< [s] time the shortfall must last
+		float average_time{2.f};   ///< [s] time constant of the slow average used without a target
+	};
+
+	SealMonitor() = default;
+	explicit SealMonitor(const Config &config) : _config(config) {}
+
+	void setDrop(float drop) { _config.drop = drop; }
+
+	/** Forget a shortfall in progress, e.g. while a top-up overrides the thrust; the average is kept. */
+	void pause()
+	{
+		_short_since = NAN;
+		_last_time = NAN;
+		_shortfall = NAN;
+	}
+
+	void reset()
+	{
+		_average = NAN;
+		_short_since = NAN;
+		_last_time = NAN;
+		_shortfall = NAN;
+	}
+
+	/**
+	 * @param time [s] monotonic time
+	 * @param speed measured rotor speed (fraction of the reference speed); NaN when unknown
+	 * @param target speed the loop holds (same units); NaN on fixed thrust
+	 * @return true while a leak is seen
+	 */
+	bool update(float time, float speed, float target)
+	{
+		const float dt = std::isfinite(_last_time) ? (time - _last_time) : 0.f;
+		_last_time = time;
+
+		if (!std::isfinite(speed) || !(_config.drop > 0.f)) {
+			_short_since = NAN;
+			_shortfall = NAN;
+			return false;
+		}
+
+		float reference = target;
+
+		if (!std::isfinite(target)) {
+			if (!std::isfinite(_average)) {
+				_average = speed;
+			}
+
+			reference = _average;
+		}
+
+		_shortfall = reference - speed;
+		const bool short_now = _shortfall > _config.drop;
+
+		if (short_now) {
+			if (!std::isfinite(_short_since)) {
+				_short_since = time;
+			}
+
+		} else {
+			_short_since = NAN;
+
+			// the average follows only while there is no shortfall, so a leak cannot drag it down
+			if (dt > 0.f) {
+				const float alpha = dt / (_config.average_time + dt);
+				_average += alpha * (speed - _average);
+			}
+		}
+
+		return std::isfinite(_short_since) && (time - _short_since >= _config.leak_time);
+	}
+
+	/** Reference minus measured speed at the last update; NaN without a speed. */
+	float shortfall() const { return _shortfall; }
+
+private:
+	Config _config{};
+	float _average{NAN};
+	float _short_since{NAN};
+	float _last_time{NAN};
+	float _shortfall{NAN};
+};
+
+/**
+ * The lowest rotor speed that still holds the vehicle on the ceiling.
+ *
+ * Once settled, the held speed is lowered at rate. At the first leak the
+ * probe stops and holds margin above the speed at which the leak began;
+ * at min it stops and holds min. It runs once: holding is a matter of rotor
+ * speed, which the speed loop keeps whatever the battery voltage.
+ */
+class SpeedProbe
+{
+public:
+	struct Config {
+		float settle_time{3.f};   ///< [s] after the start before probing
+		float rate{0.005f};       ///< lowering rate (fraction of the reference speed per second)
+		float margin{0.04f};      ///< held above the speed where the leak began
+		float min{0.6f};          ///< never below
+	};
+
+	enum class State {
+		Off,
+		Settling,
+		Probing,
+		Done,
+	};
+
+	SpeedProbe() = default;
+	explicit SpeedProbe(const Config &config) : _config(config) {}
+
+	/** Start (or switch off, enabled false) at time. */
+	void start(float time, bool enabled, float margin, float min)
+	{
+		_config.margin = margin;
+		_config.min = min;
+		_state = enabled ? State::Settling : State::Off;
+		_start_time = time;
+		_last_time = time;
+		_found = NAN;
+	}
+
+	/**
+	 * @param time [s] monotonic time
+	 * @param target speed held now
+	 * @param leak whether a leak (or a top-up) began this step
+	 * @return speed to hold
+	 */
+	float update(float time, float target, bool leak)
+	{
+		const float dt = time - _last_time;
+		_last_time = time;
+
+		switch (_state) {
+		case State::Settling:
+			if (time - _start_time >= _config.settle_time) {
+				_state = State::Probing;
+			}
+
+			return target;
+
+		case State::Probing:
+			if (leak) {
+				_found = target;
+				_state = State::Done;
+				return std::fmin(target + _config.margin, 1.f);
+			}
+
+			target -= _config.rate * dt;
+
+			if (target <= _config.min) {
+				_state = State::Done;
+				return _config.min;
+			}
+
+			return target;
+
+		default:
+			return target;
+		}
+	}
+
+	State state() const { return _state; }
+	bool probing() const { return _state == State::Probing; }
+
+	/** Speed at which the probe's leak began; NaN when none was found. */
+	float found() const { return _found; }
+
+private:
+	Config _config{};
+	State _state{State::Off};
+	float _start_time{0.f};
+	float _last_time{0.f};
+	float _found{NAN};
 };
 
 } // namespace ceiling_perch

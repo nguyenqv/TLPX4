@@ -164,3 +164,42 @@ parameters:
       decimal: 3
       increment: 0.001
       unit: m
+    PERCH_SEAL_DROP:
+      description:
+        short: Rotor slow-down that means the seal leaks
+        long: While perched, a mean rotor speed this far below the speed loop's target (on fixed thrust, below its own slow average) for 20 ms is read as a leak in the seal and tops the thrust up as for PERCH_TOPUP_GAP. Fraction of the climb's rotor speed. Needs ESC speed telemetry. Set to 0 to disable.
+      type: float
+      default: 0.025
+      min: 0.0
+      max: 0.2
+      decimal: 3
+      increment: 0.005
+      unit: norm
+    PERCH_SPD_PROBE:
+      description:
+        short: Probe for the lowest holding rotor speed
+        long: Once settled on the ceiling (3 s), lower the held rotor speed by 0.005 of the climb's speed per second, then hold PERCH_SPD_MARGIN above the speed of the first leak or top-up, or PERCH_SPD_MIN if reached first. Once per perch. Only used when PERCH_SPD_HOLD is enabled; needs ESC speed telemetry.
+      type: boolean
+      default: 1
+    PERCH_SPD_MARGIN:
+      description:
+        short: Margin above the lowest holding rotor speed
+        long: Fraction of the climb's rotor speed.
+      type: float
+      default: 0.04
+      min: 0.0
+      max: 0.3
+      decimal: 2
+      increment: 0.01
+      unit: norm
+    PERCH_SPD_MIN:
+      description:
+        short: Lowest rotor speed the probe tries
+        long: Fraction of the climb's rotor speed.
+      type: float
+      default: 0.6
+      min: 0.3
+      max: 1.0
+      decimal: 2
+      increment: 0.01
+      unit: norm

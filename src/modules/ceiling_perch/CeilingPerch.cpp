@@ -78,6 +78,18 @@ constexpr float DETACH_GAP = 0.01f;             // [m] gap that means the top ha
 // a slip it recovers; beyond this the ceiling's pull is spent and the top-up cannot win
 constexpr float TOPUP_DETACH_GAP = 0.025f;      // [m]
 constexpr float BRAKE_SPEED = 1.f;              // rotor speed of the brake, as a fraction of the climb's (hover)
+constexpr float HOVER_THRUST_WINDOW = 0.2f;     // [s] end of the brake over which the hover thrust is measured
+// the seal monitor starts once the thrust ramp after contact has settled
+constexpr float SEAL_SETTLE_TIME = THRUST_RAMP_TIME + 0.5f; // [s]
+// and again after a top-up, while the speed loop settles on its new target
+constexpr float SEAL_SETTLE_AFTER_TOPUP = 1.f;  // [s]
+// Sealed, the ceiling unloads the rotors, so they turn faster per unit of thrust than in free air. The brake
+// needs the free-air thrust: measure the ratio once settled on the ceiling, before the probe starts.
+constexpr float UNLOAD_WINDOW_START = SEAL_SETTLE_TIME;   // [s] after contact
+constexpr float UNLOAD_WINDOW_END = SEAL_SETTLE_TIME + 1.f;
+// While the seal monitor runs, a gap reading above PERCH_TOPUP_GAP without the rotors slowing is taken as sensor
+// noise unless it lasts this long (an open seal slows them at once: torque about 1.1 of free air at 5 mm)
+constexpr float GAP_CONFIRM_TIME = 0.1f;        // [s]
 
 const char *phaseName(uint8_t phase)
 {
@@ -280,13 +292,24 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_release_requested = false;
 		_release_reason = ceiling_perch_status_s::RELEASE_NONE;
 		_climb_speed_sum = 0.f;
+		_climb_thrust_sum = 0.f;
 		_climb_speed_count = 0;
+		_climb_thrust = NAN;
+		_unload = NAN;
+		_gap_high_since = NAN;
 		_speed_reference = NAN;
 		_speed_target = NAN;
 		_topups = 0;
 		_topup_active = false;
 		_brake_ff = NAN;
 		_perch_thrust_last = NAN;
+		_leak_active = false;
+		_seal_leaks = 0;
+		_hover_thrust_sum = 0.f;
+		_hover_thrust_count = 0;
+		_hover_thrust = NAN;
+		_seal_monitor.reset();
+		_speed_probe.start(0.f, false, _param_perch_spd_margin.get(), _param_perch_spd_min.get());
 		_contact_detector.reset();
 		enter(ceiling_perch_status_s::PHASE_ENGAGE, now);
 		break;
@@ -387,8 +410,9 @@ void CeilingPerch::step(const hrt_abstime now)
 		publishClimb(_param_perch_climb_vel.get() * ease(t / CLIMB_RAMP_TIME), now);
 
 		// the rotor speed in the steady climb is the reference the hold on the ceiling is a fraction of
-		if ((t > CLIMB_RAMP_TIME) && PX4_ISFINITE(_rotor_speed)) {
+		if ((t > CLIMB_RAMP_TIME) && PX4_ISFINITE(_rotor_speed) && PX4_ISFINITE(_collective_thrust)) {
 			_climb_speed_sum += _rotor_speed;
+			_climb_thrust_sum += _collective_thrust;
 			_climb_speed_count++;
 		}
 
@@ -412,6 +436,10 @@ void CeilingPerch::step(const hrt_abstime now)
 			_thrust_contact = PX4_ISFINITE(_collective_thrust) ? _collective_thrust : _param_perch_thr_hold.get();
 			_detach_detector.reset();
 			_speed_reference = (_climb_speed_count > 0) ? _climb_speed_sum / _climb_speed_count : NAN;
+			_climb_thrust = (_climb_speed_count > 0) ? _climb_thrust_sum / _climb_speed_count : NAN;
+			_unload_sum = 0.f;
+			_unload_count = 0;
+			_unload = NAN;
 			_speed_target = ((_param_perch_spd_hold.get() > 0.f) && PX4_ISFINITE(_speed_reference)) ? _param_perch_spd_hold.get() :
 					NAN;
 
@@ -426,6 +454,13 @@ void CeilingPerch::step(const hrt_abstime now)
 							   -SPEED_INTEGRATOR_LIMIT, SPEED_INTEGRATOR_LIMIT);
 			_hold_step = 0.f;
 			_topup_active = false;
+			_topup_end = NAN;
+			_leak_active = false;
+			_seal_monitor.reset();
+			_seal_monitor.setDrop(_param_perch_seal_drop.get());
+			// the probe needs the speed loop: holding is a matter of rotor speed
+			_speed_probe.start(0.f, _param_perch_spd_probe.get() && PX4_ISFINITE(_speed_target),
+					   _param_perch_spd_margin.get(), _param_perch_spd_min.get());
 			enter(ceiling_perch_status_s::PHASE_PERCHED, now);
 
 		} else if (t > CREEP_TIMEOUT) {
@@ -442,11 +477,13 @@ void CeilingPerch::step(const hrt_abstime now)
 			const float dt = math::constrain(1e-6f * static_cast<float>(now - _last_step), 0.f, 0.1f);
 			const float hold_ff = _param_perch_thr_hold.get();
 			float hold_thrust;
+			const float speed_ratio = PX4_ISFINITE(_speed_reference) ? _rotor_speed / _speed_reference : NAN;
+			// the target eases from the speed at contact to the hold over THRUST_RAMP_TIME
+			const float target = PX4_ISFINITE(_speed_target) ?
+					     _speed_contact + (_speed_target - _speed_contact) * ease(t / THRUST_RAMP_TIME) : NAN;
 
 			if (PX4_ISFINITE(_speed_target) && PX4_ISFINITE(_rotor_speed)) {
-				// the target eases from the speed at contact to the hold over THRUST_RAMP_TIME
-				const float target = _speed_contact + (_speed_target - _speed_contact) * ease(t / THRUST_RAMP_TIME);
-				const float error = target - _rotor_speed / _speed_reference;
+				const float error = target - speed_ratio;
 
 				if (!_topup_active) { // the top-up overrides the thrust: do not wind up meanwhile
 					_hold_integrator = math::constrain(_hold_integrator + SPEED_KI * error * dt,
@@ -462,24 +499,98 @@ void CeilingPerch::step(const hrt_abstime now)
 				hold_thrust = hold_ff + _hold_step;
 			}
 
-			// the gap beginning to open: top up to the thrust at contact until it seals again, and hold faster
-			const float topup_gap = _param_perch_topup_gap.get();
+			// a leak in the seal, from the rotors slowing on the same throttle: seen before the gap is
+			// large enough for the upward sensor. Not while a top-up overrides the thrust.
+			bool leak_start = false;
 
-			if ((topup_gap > 0.f) && (t > FOLLOW_ATTITUDE_AFTER) && !_topup_active
-			    && ((PX4_ISFINITE(_gap) && (_gap > topup_gap)) || (_vehicle_local_position.vz > TOPUP_DOWN_SPEED))) {
+			if ((t > SEAL_SETTLE_TIME) && !_topup_active
+			    && !(PX4_ISFINITE(_topup_end) && (t - _topup_end < SEAL_SETTLE_AFTER_TOPUP))) {
+				const bool leak = _seal_monitor.update(t, speed_ratio, target);
+				leak_start = leak && !_leak_active;
+				_leak_active = leak;
+
+				if (leak_start) {
+					_seal_leaks++;
+				}
+
+			} else {
+				_seal_monitor.pause();
+				_leak_active = false;
+			}
+
+			// how much faster per unit of thrust the rotors turn sealed than in the climb
+			if ((t > UNLOAD_WINDOW_START) && (t < UNLOAD_WINDOW_END) && !_topup_active && PX4_ISFINITE(speed_ratio)
+			    && PX4_ISFINITE(_collective_thrust) && (_collective_thrust > 0.05f) && PX4_ISFINITE(_climb_thrust)) {
+				_unload_sum += speed_ratio / _collective_thrust * _climb_thrust;
+				_unload_count++;
+
+			} else if ((t >= UNLOAD_WINDOW_END) && !PX4_ISFINITE(_unload) && (_unload_count > 0)) {
+				_unload = math::constrain(_unload_sum / _unload_count, 0.8f, 2.f);
+				PX4_INFO("rotors %.2f times as fast per unit of thrust on the ceiling as in the climb", (double)_unload);
+			}
+
+			// the gap beginning to open (or the seal leaking): top up to the thrust at contact until it seals
+			// again, and hold faster. With the seal monitor running, a gap the rotors do not feel must last.
+			const float topup_gap = _param_perch_topup_gap.get();
+			const bool gap_high = (topup_gap > 0.f) && PX4_ISFINITE(_gap) && (_gap > topup_gap);
+
+			if (gap_high) {
+				if (!PX4_ISFINITE(_gap_high_since)) {
+					_gap_high_since = t;
+				}
+
+			} else {
+				_gap_high_since = NAN;
+			}
+
+			const bool monitor_running = PX4_ISFINITE(speed_ratio) && PX4_ISFINITE(target) && (_param_perch_seal_drop.get() > 0.f)
+						     && (t > SEAL_SETTLE_TIME);
+			const bool rotors_slow = PX4_ISFINITE(_seal_monitor.shortfall())
+						 && (_seal_monitor.shortfall() > 0.5f * _param_perch_seal_drop.get());
+			const bool gap_confirmed = gap_high && (!monitor_running || rotors_slow
+								|| (t - _gap_high_since >= GAP_CONFIRM_TIME));
+			const bool gap_opening = (topup_gap > 0.f) && (gap_confirmed || (_vehicle_local_position.vz > TOPUP_DOWN_SPEED));
+			const bool topup_start = (t > FOLLOW_ATTITUDE_AFTER) && !_topup_active && (gap_opening || leak_start);
+
+			if (topup_start) {
 				_topup_active = true;
 				_topups++;
 				_reseal_since = NAN;
+				_target_before_topup = _speed_target;
+				_thrust_before_topup = _perch_thrust_last;
 
-				if (PX4_ISFINITE(_speed_target)) {
+				if (_speed_probe.probing()) {
+					// the probe found the lowest holding speed: hold a margin above it
+					_speed_target = _speed_probe.update(t, _speed_target, true);
+					PX4_INFO("lowest holding speed %.3f of the climb's: holding %.3f", (double)_speed_probe.found(),
+						 (double)_speed_target);
+
+				} else if (PX4_ISFINITE(_speed_target)) {
 					_speed_target = math::min(_speed_target + TOPUP_STEP, 1.f);
 
 				} else {
 					_hold_step += TOPUP_STEP;
 				}
 
-				PX4_WARN("gap opening (%.1f mm, down %.2f m/s): thrust top-up %d", (double)(1000.f * _gap),
-					 (double)_vehicle_local_position.vz, _topups);
+				if (gap_opening) {
+					PX4_WARN("gap opening (%.1f mm, down %.2f m/s): thrust top-up %d", (double)(1000.f * _gap),
+						 (double)_vehicle_local_position.vz, _topups);
+
+				} else {
+					PX4_WARN("seal leaking (rotors %.1f %% slow): thrust top-up %d",
+						 (double)(100.f * _seal_monitor.shortfall()), _topups);
+				}
+
+			} else if (PX4_ISFINITE(_speed_target)) {
+				const bool was_probing = _speed_probe.probing();
+				_speed_target = _speed_probe.update(t, _speed_target, false);
+
+				if (!was_probing && _speed_probe.probing()) {
+					PX4_INFO("probing for the lowest holding speed from %.3f", (double)_speed_target);
+
+				} else if (was_probing && !_speed_probe.probing()) {
+					PX4_INFO("probe at PERCH_SPD_MIN without a leak: holding %.3f", (double)_speed_target);
+				}
 			}
 
 			if (_topup_active) {
@@ -490,6 +601,16 @@ void CeilingPerch::step(const hrt_abstime now)
 
 					if (t - _reseal_since > RESEAL_TIME) {
 						_topup_active = false;
+						_topup_end = t;
+
+						// carry on from the thrust that held before the top-up, scaled to the raised target
+						// (rotor speed taken as proportional to thrust), not from the old target's
+						if (PX4_ISFINITE(_speed_target) && PX4_ISFINITE(_target_before_topup) && (_target_before_topup > 0.f)
+						    && PX4_ISFINITE(_thrust_before_topup)) {
+							_hold_integrator = math::constrain(_thrust_before_topup * _speed_target / _target_before_topup - hold_ff,
+											   -SPEED_INTEGRATOR_LIMIT, SPEED_INTEGRATOR_LIMIT);
+						}
+
 						PX4_INFO("sealed again");
 					}
 
@@ -563,7 +684,10 @@ void CeilingPerch::step(const hrt_abstime now)
 			_brake_ff = _param_perch_thr_brake.get();
 
 			if (PX4_ISFINITE(_speed_target) && (_speed_target > 0.f) && PX4_ISFINITE(_perch_thrust_last)) {
-				_brake_ff = math::max(_brake_ff, _perch_thrust_last * BRAKE_SPEED / _speed_target);
+				// in free air the rotors need more thrust for a speed than on the ceiling (unloaded there)
+				const float unload = PX4_ISFINITE(_unload) ? _unload : 1.f;
+				_brake_ff = math::max(_brake_ff, _perch_thrust_last * unload * BRAKE_SPEED / _speed_target);
+				PX4_INFO("brake feed-forward %.3f", (double)_brake_ff);
 			}
 
 			_hold_integrator = 0.f;
@@ -576,6 +700,16 @@ void CeilingPerch::step(const hrt_abstime now)
 							   -SPEED_INTEGRATOR_LIMIT, SPEED_INTEGRATOR_LIMIT);
 			_thrust = math::constrain(_brake_ff + SPEED_KP * error + _hold_integrator, 0.f, 1.f);
 
+			// the thrust that turns the rotors at the climb's speed in free air is the hover thrust whatever the
+			// battery voltage (rotor speed taken as proportional to thrust): the hover thrust estimator restarts
+			// from it, as it learned nothing while the ceiling carried the weight
+			const float speed_ratio = _rotor_speed / _speed_reference;
+
+			if ((t > _param_perch_brake_t.get() - HOVER_THRUST_WINDOW) && (speed_ratio > 0.5f)) {
+				_hover_thrust_sum += _thrust * BRAKE_SPEED / speed_ratio;
+				_hover_thrust_count++;
+			}
+
 		} else {
 			_thrust = _brake_ff;
 		}
@@ -583,6 +717,11 @@ void CeilingPerch::step(const hrt_abstime now)
 		publishAttitude(_thrust, levelAttitude(), now);
 
 		if (t > _param_perch_brake_t.get()) {
+			if (_hover_thrust_count > 0) {
+				_hover_thrust = _hover_thrust_sum / _hover_thrust_count;
+				PX4_INFO("hover thrust from the brake: %.3f", (double)_hover_thrust);
+			}
+
 			_thrust = NAN;
 			// until the upward sensor reads again, below the lower of the contact and release heights
 			_z_catch = math::max(_z_contact, _z_release) + _param_perch_catch_gap.get();
@@ -737,6 +876,21 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 	status.rotor_speed_target = _speed_target;
 	status.topups = _topups;
 	status.topup_active = _topup_active;
+	status.rotor_speed_shortfall = (_phase == ceiling_perch_status_s::PHASE_PERCHED) ? _seal_monitor.shortfall() : NAN;
+	status.seal_leaks = _seal_leaks;
+
+	switch (_speed_probe.state()) {
+	case ceiling_perch::SpeedProbe::State::Settling: status.probe_state = ceiling_perch_status_s::PROBE_SETTLING; break;
+
+	case ceiling_perch::SpeedProbe::State::Probing: status.probe_state = ceiling_perch_status_s::PROBE_PROBING; break;
+
+	case ceiling_perch::SpeedProbe::State::Done: status.probe_state = ceiling_perch_status_s::PROBE_DONE; break;
+
+	default: status.probe_state = ceiling_perch_status_s::PROBE_OFF; break;
+	}
+
+	status.probe_found = _speed_probe.found();
+	status.hover_thrust = _hover_thrust;
 	status.timestamp = now;
 	_status_pub.publish(status);
 }
@@ -853,6 +1007,15 @@ PERCH_CATCH_GAP below the ceiling and lands. A battery at its reserve on the
 way up stops the climb and lands. Coming off the ceiling unexpectedly while
 perched (the upward sensor reads a gap above 10 mm, or the vehicle moves down
 faster than 0.3 m/s for 0.1 s) goes straight to the brake and catch.
+
+With ESC speed telemetry it holds the mean rotor speed at PERCH_SPD_HOLD of the
+climb's instead of a fixed thrust. A gap above PERCH_TOPUP_GAP, or the rotors
+slowing PERCH_SEAL_DROP below their target (the seal leaking: an unsealed rotor
+carries more torque), tops the thrust up until it seals again. With
+PERCH_SPD_PROBE it then lowers the held speed until the seal first leaks and
+holds PERCH_SPD_MARGIN above that. In the brake it measures the thrust that
+turns the rotors at the climb's speed (hover), from which the hover thrust
+estimator restarts after the perch.
 
 Leaving offboard mode hands the vehicle back at once.
 

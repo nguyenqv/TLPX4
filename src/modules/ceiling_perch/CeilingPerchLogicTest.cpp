@@ -244,3 +244,180 @@ TEST(CeilingPerchLogic, WiderDetachGapWhileRecovering)
 	detector.setDetachGap(0.01f);
 	EXPECT_TRUE(detector.update(2 * DT, true, 0.015f, 0.f));
 }
+
+TEST(CeilingPerchLogic, SealHoldsAtTheTarget)
+{
+	// sealed and held at the target, with a little speed noise: no leak
+	SealMonitor monitor;
+	bool leak = false;
+
+	for (int i = 0; i < 500; i++) {
+		const float noise = 0.005f * std::sin(0.7f * static_cast<float>(i));
+		leak = leak || monitor.update(i * DT, 0.85f + noise, 0.85f);
+	}
+
+	EXPECT_FALSE(leak);
+}
+
+TEST(CeilingPerchLogic, SealLeakWhenTheSpeedDrops)
+{
+	// the gap opens at 1 s: the rotors slow 3 % below the target within a step; called after 20 ms
+	SealMonitor monitor;
+	float t_leak = NAN;
+
+	for (int i = 0; i < 200; i++) {
+		const float t = i * DT;
+		const float speed = (t < 1.f) ? 0.85f : 0.85f * 0.97f;
+
+		if (monitor.update(t, speed, 0.85f) && !std::isfinite(t_leak)) {
+			t_leak = t;
+		}
+	}
+
+	ASSERT_TRUE(std::isfinite(t_leak));
+	EXPECT_NEAR(t_leak, 1.025f, 0.006f); // 20 ms after the drop, within a step
+	EXPECT_NEAR(monitor.shortfall(), 0.85f * 0.03f, 1e-5f);
+}
+
+TEST(CeilingPerchLogic, SealNoLeakOnABriefDip)
+{
+	// a single 10 ms dip is shorter than the leak time
+	SealMonitor monitor;
+	bool leak = false;
+
+	for (int i = 0; i < 200; i++) {
+		const float speed = (i == 100) ? 0.80f : 0.85f;
+		leak = leak || monitor.update(i * DT, speed, 0.85f);
+	}
+
+	EXPECT_FALSE(leak);
+}
+
+TEST(CeilingPerchLogic, SealSpeedAboveTheTargetIsNoLeak)
+{
+	// after a top-up, or while the target eases down, the rotors turn faster than the target
+	SealMonitor monitor;
+	bool leak = false;
+
+	for (int i = 0; i < 200; i++) {
+		leak = leak || monitor.update(i * DT, 0.95f, 0.85f);
+	}
+
+	EXPECT_FALSE(leak);
+}
+
+TEST(CeilingPerchLogic, SealLeakOnFixedThrustFromTheAverage)
+{
+	// no target: the slow average of the speed is the reference; a slow sag (battery) is followed,
+	// a sudden 4 % drop is a leak
+	SealMonitor monitor;
+	bool leak_before = false;
+	float t_leak = NAN;
+
+	for (int i = 0; i < 1000; i++) {
+		const float t = i * DT;
+		const float sag = 0.80f - 0.002f * t; // 0.2 % a second
+		const float speed = (t < 8.f) ? sag : 0.96f * sag;
+		const bool leak = monitor.update(t, speed, NAN);
+
+		if (t < 8.f) {
+			leak_before = leak_before || leak;
+
+		} else if (leak && !std::isfinite(t_leak)) {
+			t_leak = t;
+		}
+	}
+
+	EXPECT_FALSE(leak_before);
+	ASSERT_TRUE(std::isfinite(t_leak));
+	EXPECT_LT(t_leak, 8.05f);
+}
+
+TEST(CeilingPerchLogic, SealOffWithoutSpeedOrWithZeroDrop)
+{
+	SealMonitor monitor;
+	bool leak = false;
+
+	for (int i = 0; i < 100; i++) {
+		leak = leak || monitor.update(i * DT, NAN, 0.85f);
+	}
+
+	EXPECT_FALSE(leak);
+	EXPECT_FALSE(std::isfinite(monitor.shortfall()));
+
+	monitor.setDrop(0.f);
+
+	for (int i = 100; i < 200; i++) {
+		leak = leak || monitor.update(i * DT, 0.5f, 0.85f);
+	}
+
+	EXPECT_FALSE(leak);
+}
+
+TEST(CeilingPerchLogic, ProbeFindsTheLeakAndHoldsAMarginAbove)
+{
+	// settle 3 s at 0.85, lower at 0.005/s; the seal leaks below 0.76: hold 0.80
+	SpeedProbe probe;
+	probe.start(0.f, true, 0.04f, 0.6f);
+	float target = 0.85f;
+	float t_found = NAN;
+
+	for (int i = 1; i < 6000; i++) {
+		const float t = i * DT;
+		const bool leak = probe.probing() && (target < 0.76f);
+		target = probe.update(t, target, leak);
+
+		if ((probe.state() == SpeedProbe::State::Done) && !std::isfinite(t_found)) {
+			t_found = t;
+		}
+
+		if (t < 3.f) {
+			EXPECT_FLOAT_EQ(target, 0.85f);
+		}
+	}
+
+	ASSERT_TRUE(std::isfinite(t_found));
+	EXPECT_NEAR(t_found, 3.f + (0.85f - 0.76f) / 0.005f, 0.05f);
+	EXPECT_NEAR(probe.found(), 0.76f, 0.001f);
+	EXPECT_NEAR(target, 0.80f, 0.001f);
+}
+
+TEST(CeilingPerchLogic, ProbeStopsAtTheFloor)
+{
+	SpeedProbe probe;
+	probe.start(0.f, true, 0.04f, 0.7f);
+	float target = 0.85f;
+
+	for (int i = 1; i < 10000; i++) {
+		target = probe.update(i * DT, target, false);
+	}
+
+	EXPECT_EQ(probe.state(), SpeedProbe::State::Done);
+	EXPECT_FLOAT_EQ(target, 0.7f);
+	EXPECT_FALSE(std::isfinite(probe.found()));
+}
+
+TEST(CeilingPerchLogic, ProbeOffLeavesTheTarget)
+{
+	SpeedProbe probe;
+	probe.start(0.f, false, 0.04f, 0.6f);
+	float target = 0.85f;
+
+	for (int i = 1; i < 2000; i++) {
+		target = probe.update(i * DT, target, i == 1500);
+	}
+
+	EXPECT_EQ(probe.state(), SpeedProbe::State::Off);
+	EXPECT_FLOAT_EQ(target, 0.85f);
+}
+
+TEST(CeilingPerchLogic, ProbeIgnoresALeakWhileSettling)
+{
+	// a leak in the first seconds (the snap settling) is the top-up's business, not the probe's
+	SpeedProbe probe;
+	probe.start(0.f, true, 0.04f, 0.6f);
+	float target = 0.85f;
+	target = probe.update(1.f, target, true);
+	EXPECT_EQ(probe.state(), SpeedProbe::State::Settling);
+	EXPECT_FLOAT_EQ(target, 0.85f);
+}
