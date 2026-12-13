@@ -155,6 +155,42 @@ void MulticopterHoverThrustEstimator::Run()
 	const float dt = (local_pos.timestamp - _timestamp_last) * 1e-6f;
 	_timestamp_last = local_pos.timestamp;
 
+	// On a ceiling (and just off it, while ceiling_perch flies attitude setpoints) a contact carries
+	// part of the weight, so thrust and acceleration say nothing about the hover thrust: hold the
+	// estimate. ceiling_perch measures the hover thrust in its brake, when the rotors turn at the
+	// climb's speed in free air; restart from it, as the battery may have sagged meanwhile.
+	if (_ceiling_perch_status_sub.updated()) {
+		ceiling_perch_status_s ceiling_perch_status;
+
+		if (_ceiling_perch_status_sub.copy(&ceiling_perch_status)) {
+			const uint8_t phase = ceiling_perch_status.phase;
+			const bool on_ceiling = (phase == ceiling_perch_status_s::PHASE_PERCHED)
+						|| (phase == ceiling_perch_status_s::PHASE_RELEASE)
+						|| (phase == ceiling_perch_status_s::PHASE_BRAKE);
+
+			if (_on_ceiling && !on_ceiling && PX4_ISFINITE(ceiling_perch_status.hover_thrust)) {
+				const float hover_thrust = math::constrain(ceiling_perch_status.hover_thrust,
+							   _param_mpc_thr_hover.get() - _param_hte_thr_range.get(),
+							   _param_mpc_thr_hover.get() + _param_hte_thr_range.get());
+				_hover_thrust_ekf.setHoverThrust(hover_thrust);
+				PX4_INFO("hover thrust %.3f after the ceiling", (double)hover_thrust);
+			}
+
+			_on_ceiling = on_ceiling;
+			_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
+		}
+	}
+
+	// ceiling_perch publishes its status every cycle while it flies: a silent one has stopped
+	if (_on_ceiling && (hrt_elapsed_time(&_ceiling_perch_status_timestamp) > 500_ms)) {
+		_on_ceiling = false;
+	}
+
+	if (_on_ceiling && _armed) {
+		perf_end(_cycle_perf);
+		return;
+	}
+
 	if (_armed && _in_air && (dt > 0.001f) && (dt < 1.f) && PX4_ISFINITE(local_pos.az)) {
 
 		_hover_thrust_ekf.predict(dt);

@@ -52,6 +52,7 @@
 #include <uORB/Publication.hpp>
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionCallback.hpp>
+#include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/hover_thrust_estimate.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/vehicle_attitude.h>
@@ -111,12 +112,15 @@ private:
 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _vehicle_thrust_setpoint_sub{ORB_ID(vehicle_thrust_setpoint)};
 	uORB::Subscription _control_allocator_status_sub{ORB_ID(control_allocator_status)};
+	uORB::Subscription _ceiling_perch_status_sub{ORB_ID(ceiling_perch_status)};
 
 	hrt_abstime _timestamp_last{0};
 
 	bool _armed{false};
 	bool _landed{false};
 	bool _in_air{false};
+	bool _on_ceiling{false}; ///< held by a ceiling contact (ceiling_perch): thrust does not balance weight
+	hrt_abstime _ceiling_perch_status_timestamp{0};
 
 	bool _valid{false};
 
