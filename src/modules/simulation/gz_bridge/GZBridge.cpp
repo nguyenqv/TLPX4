@@ -41,6 +41,8 @@
 #include <px4_platform_common/getopt.h>
 
 #include <algorithm>
+#include <cmath>
+#include <vector>
 #include <iostream>
 #include <string>
 
@@ -323,9 +325,7 @@ bool GZBridge::subscribeLaserScan(bool required)
 
 bool GZBridge::subscribeDistanceSensor(bool required)
 {
-	std::string lidar_sensor = buildBaseTopic("lidar_sensor_link") + "lidar/scan";
-
-	// Find the lidar link orientation relative to the base_link
+	// Find the lidar link orientations relative to the base_link
 	gz::msgs::Empty req;
 	gz::msgs::Scene scene;
 	bool result = false;
@@ -346,33 +346,53 @@ bool GZBridge::subscribeDistanceSensor(bool required)
 
 	// link poses are relative to the model frame
 	gz::math::Quaterniond q_model_base{gz::math::Quaterniond::Identity};
-	gz::math::Quaterniond q_model_lidar{gz::math::Quaterniond::Identity};
-	bool lidar_found = false;
+	gz::math::Quaterniond q_model_lidar[_MAX_LIDAR_SENSORS] {};
+	bool lidar_found[_MAX_LIDAR_SENSORS] {};
 
 	for (const auto &link : model->link()) {
 		if (link.name() == "base_link") {
 			q_model_base = gz::msgs::Convert(link.pose()).Rot();
+			continue;
+		}
 
-		} else if (link.name() == "lidar_sensor_link") {
-			q_model_lidar = gz::msgs::Convert(link.pose()).Rot();
-			lidar_found = true;
+		for (uint8_t i = 0; i < _MAX_LIDAR_SENSORS; i++) {
+			if (link.name() == lidarLinkName(i)) {
+				q_model_lidar[i] = gz::msgs::Convert(link.pose()).Rot();
+				lidar_found[i] = true;
+			}
 		}
 	}
 
-	// models without a lidar have no lidar_sensor_link, nothing to subscribe to
-	if (!lidar_found) {
-		return true;
-	}
+	for (uint8_t i = 0; i < _MAX_LIDAR_SENSORS; i++) {
+		// models without a lidar have no lidar_sensor_link, nothing to subscribe to
+		if (!lidar_found[i]) {
+			continue;
+		}
 
-	_lidar_link_q = q_model_base.Inverse() * q_model_lidar;
+		_lidar_link_q[i] = q_model_base.Inverse() * q_model_lidar[i];
 
-	// subscribe only once _lidar_link_q is set, so the callback never reads it mid-update
-	if (!_node.Subscribe(lidar_sensor, &GZBridge::laserScantoLidarSensorCallback, this)) {
-		PX4_WARN("failed to subscribe to %s", lidar_sensor.c_str());
-		return required ? false : true;
+		// subscribe only once _lidar_link_q is set, so the callback never reads it mid-update
+		const std::string lidar_sensor = buildBaseTopic(lidarLinkName(i)) + "lidar/scan";
+
+		std::function<void(const gz::msgs::LaserScan &)> callback = [this, i](const gz::msgs::LaserScan & msg) {
+			laserScantoLidarSensorCallback(msg, i);
+		};
+
+		if (!_node.Subscribe(lidar_sensor, callback)) {
+			PX4_WARN("failed to subscribe to %s", lidar_sensor.c_str());
+
+			if (i == 0 && required) {
+				return false;
+			}
+		}
 	}
 
 	return true;
+}
+
+std::string GZBridge::lidarLinkName(uint8_t instance)
+{
+	return (instance == 0) ? "lidar_sensor_link" : "lidar_sensor_link_" + std::to_string(instance);
 }
 
 bool GZBridge::subscribeAirspeed(bool required)
@@ -924,11 +944,16 @@ void GZBridge::navSatCallback(const gz::msgs::NavSat &msg, uint8_t instance_inde
 	}
 }
 
-void GZBridge::laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg)
+void GZBridge::laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg, uint8_t instance)
 {
-	_px4_rangefinder.set_min_distance(static_cast<float>(msg.range_min()));
-	_px4_rangefinder.set_max_distance(static_cast<float>(msg.range_max()));
-	_px4_rangefinder.set_rangefinder_type(distance_sensor_s::MAV_DISTANCE_SENSOR_LASER);
+	PX4Rangefinder &rangefinder = _px4_rangefinder[instance];
+
+	// stamped like the IMU: the scan's sim time, which the PX4 clock can marginally trail
+	const uint64_t timestamp_scan = msg.header().stamp().sec() * 1000000ULL + msg.header().stamp().nsec() / 1000ULL;
+	const hrt_abstime timestamp_sample = std::min(timestamp_scan, hrt_absolute_time());
+	rangefinder.set_min_distance(static_cast<float>(msg.range_min()));
+	rangefinder.set_max_distance(static_cast<float>(msg.range_max()));
+	rangefinder.set_rangefinder_type(distance_sensor_s::MAV_DISTANCE_SENSOR_LASER);
 
 	// despite its name, world_pose is the sensor pose relative to its parent link (lidar_sensor_link),
 	// which is why it is composed with _lidar_link_q below to get the orientation in the body frame
@@ -939,9 +964,24 @@ void GZBridge::laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg)
 			pose_orientation.y(),
 			pose_orientation.z());
 
-	const float distance = static_cast<float>(msg.ranges()[0]);
+	float distance = static_cast<float>(msg.ranges()[0]);
+	int8_t quality = -1;
 
-	const gz::math::Quaterniond q_body_flu = _lidar_link_q * q_sensor;
+	if (msg.ranges_size() > 1) {
+		// A multi-zone sensor (e.g. an 8x8 time-of-flight array) reports one distance: the median of its
+		// valid zones projected on the boresight, i.e. the perpendicular distance to a surface facing it.
+		distance = multiZoneDistance(msg, quality);
+
+		const int h_count = std::max(static_cast<int>(msg.count()), 1);
+		const int v_count = std::max(static_cast<int>(msg.vertical_count()), 1);
+
+		// zones sample their centres from angle_min to angle_max: each covers one step
+		rangefinder.set_hfov(static_cast<float>((msg.angle_max() - msg.angle_min()) * h_count / std::max(h_count - 1, 1)));
+		rangefinder.set_vfov(static_cast<float>((msg.vertical_angle_max() - msg.vertical_angle_min())
+							* v_count / std::max(v_count - 1, 1)));
+	}
+
+	const gz::math::Quaterniond q_body_flu = _lidar_link_q[instance] * q_sensor;
 
 	// Gazebo uses FLU, distance_sensor.q is expected in FRD (rotate 180 deg about x on both sides)
 	const gz::math::Quaterniond q_body(q_body_flu.W(), q_body_flu.X(), -q_body_flu.Y(), -q_body_flu.Z());
@@ -952,39 +992,93 @@ void GZBridge::laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg)
 	};
 
 	if (points_like(gz::math::Vector3d::UnitX)) {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_FORWARD_FACING);
-		_px4_rangefinder.update(hrt_absolute_time(), distance);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_FORWARD_FACING);
+		rangefinder.update(timestamp_sample, distance, quality);
 
 	} else if (points_like(gz::math::Vector3d::UnitZ)) {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_DOWNWARD_FACING);
-		_px4_rangefinder.update(hrt_absolute_time(), distance);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_DOWNWARD_FACING);
+		rangefinder.update(timestamp_sample, distance, quality);
 
 	} else if (points_like(-gz::math::Vector3d::UnitZ)) {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_UPWARD_FACING);
-		_px4_rangefinder.update(hrt_absolute_time(), distance);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_UPWARD_FACING);
+		rangefinder.update(timestamp_sample, distance, quality);
 
 	} else if (points_like(-gz::math::Vector3d::UnitY)) {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_LEFT_FACING);
-		_px4_rangefinder.update(hrt_absolute_time(), distance);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_LEFT_FACING);
+		rangefinder.update(timestamp_sample, distance, quality);
 
 	} else if (points_like(gz::math::Vector3d::UnitY)) {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_RIGHT_FACING);
-		_px4_rangefinder.update(hrt_absolute_time(), distance);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_RIGHT_FACING);
+		rangefinder.update(timestamp_sample, distance, quality);
 
 	} else if (points_like(-gz::math::Vector3d::UnitX)) {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_BACKWARD_FACING);
-		_px4_rangefinder.update(hrt_absolute_time(), distance);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_BACKWARD_FACING);
+		rangefinder.update(timestamp_sample, distance, quality);
 
 	} else {
-		_px4_rangefinder.set_orientation(distance_sensor_s::ROTATION_CUSTOM);
+		rangefinder.set_orientation(distance_sensor_s::ROTATION_CUSTOM);
 		const float q[4] = {
 			static_cast<float>(q_body.W()),
 			static_cast<float>(q_body.X()),
 			static_cast<float>(q_body.Y()),
 			static_cast<float>(q_body.Z())
 		};
-		_px4_rangefinder.update(hrt_absolute_time(), distance, -1, q, 4);
+		rangefinder.update(timestamp_sample, distance, quality, q, 4);
 	}
+}
+
+float GZBridge::multiZoneDistance(const gz::msgs::LaserScan &msg, int8_t &quality)
+{
+	const int h_count = std::max(static_cast<int>(msg.count()), 1);
+	const int v_count = std::max(static_cast<int>(msg.vertical_count()), 1);
+	const double range_min = msg.range_min();
+	const double range_max = msg.range_max();
+
+	std::vector<float> projected;
+	projected.reserve(msg.ranges_size());
+	int below_min = 0;
+
+	for (int v = 0; v < v_count; v++) {
+		const double v_angle = msg.vertical_angle_min() + v * msg.vertical_angle_step();
+
+		for (int h = 0; h < h_count; h++) {
+			const int index = v * h_count + h;
+
+			if (index >= msg.ranges_size()) {
+				break;
+			}
+
+			const double range = msg.ranges(index);
+
+			// gz-sensors marks returns outside its range as -inf (too close) or +inf (too far)
+			if (!std::isfinite(range) || (range < range_min) || (range > range_max)) {
+				if (range < range_min) {
+					below_min++;
+				}
+
+				continue;
+			}
+
+			const double h_angle = msg.angle_min() + h * msg.angle_step();
+			projected.push_back(static_cast<float>(range * std::cos(h_angle) * std::cos(v_angle)));
+		}
+	}
+
+	const int zones = h_count * v_count;
+
+	if (projected.empty()) {
+		// signal_quality 0 marks the reading invalid; 0 m reads as "too close", +inf as "too far"
+		quality = 0;
+		return (2 * below_min > zones) ? 0.f : INFINITY;
+	}
+
+	// signal quality: the share of zones with a valid return
+	static constexpr int PERCENT = 100;
+	quality = static_cast<int8_t>(std::max(1, PERCENT * static_cast<int>(projected.size()) / zones));
+
+	const auto middle = projected.begin() + projected.size() / 2;
+	std::nth_element(projected.begin(), middle, projected.end());
+	return *middle;
 }
 
 void GZBridge::laserScanCallback(const gz::msgs::LaserScan &msg)

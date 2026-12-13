@@ -132,7 +132,9 @@ private:
 	void poseInfoCallback(const gz::msgs::Pose_V &msg);
 	void odometryCallback(const gz::msgs::OdometryWithCovariance &msg);
 	void navSatCallback(const gz::msgs::NavSat &msg, uint8_t instance_index);
-	void laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg);
+	void laserScantoLidarSensorCallback(const gz::msgs::LaserScan &msg, uint8_t instance);
+	static float multiZoneDistance(const gz::msgs::LaserScan &msg, int8_t &quality);
+	static std::string lidarLinkName(uint8_t instance);
 	void laserScanCallback(const gz::msgs::LaserScan &msg);
 	void opticalFlowCallback(const px4::msgs::OpticalFlow &msg);
 	void magnetometerCallback(const gz::msgs::Magnetometer &msg, uint8_t instance_index);
@@ -167,7 +169,14 @@ private:
 		{197644}   // 197644: DRV_MAG_DEVTYPE_MAGSIM, BUS: 2, ADDR: 3, TYPE: SIMULATION
 	};
 
-	PX4Rangefinder   _px4_rangefinder{10092812}; // 10092812: DRV_DIST_DEVTYPE_SIM, BUS: 1, ADDR: 1, TYPE: SIMULATION
+	// lidar_sensor_link (instance 0), lidar_sensor_link_1 ... lidar_sensor_link_3
+	static constexpr uint8_t _MAX_LIDAR_SENSORS = 4;
+	PX4Rangefinder   _px4_rangefinder[_MAX_LIDAR_SENSORS] {
+		{10092812}, // 10092812: DRV_DIST_DEVTYPE_SIM, BUS: 1, ADDR: 1, TYPE: SIMULATION
+		{10092820}, // 10092820: DRV_DIST_DEVTYPE_SIM, BUS: 2, ADDR: 1, TYPE: SIMULATION
+		{10092828}, // 10092828: DRV_DIST_DEVTYPE_SIM, BUS: 3, ADDR: 1, TYPE: SIMULATION
+		{10092836}  // 10092836: DRV_DIST_DEVTYPE_SIM, BUS: 4, ADDR: 1, TYPE: SIMULATION
+	};
 
 	static constexpr uint8_t _MAX_BARO_SENSORS = 2;
 	PX4Barometer     _px4_baro[_MAX_BARO_SENSORS] {
@@ -206,7 +215,10 @@ private:
 
 	const std::string _world_name;
 	const std::string _model_name;
-	gz::math::Quaterniond _lidar_link_q{gz::math::Quaterniond::Identity};
+	gz::math::Quaterniond _lidar_link_q[_MAX_LIDAR_SENSORS] {
+		gz::math::Quaterniond::Identity, gz::math::Quaterniond::Identity,
+		gz::math::Quaterniond::Identity, gz::math::Quaterniond::Identity
+	};
 
 	float _temperature{15.0f}; // default temperature in Celsius
 
