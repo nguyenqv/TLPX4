@@ -141,6 +141,9 @@ int GZBridge::init()
 		}
 	}
 
+	// optional: only models that carry a battery publish one
+	subscribeBattery();
+
 	// ESC mixing interface
 	if (!_mixing_interface_esc.init(_model_name)) {
 		PX4_ERR("failed to init ESC output");
@@ -393,6 +396,59 @@ bool GZBridge::subscribeDistanceSensor(bool required)
 std::string GZBridge::lidarLinkName(uint8_t instance)
 {
 	return (instance == 0) ? "lidar_sensor_link" : "lidar_sensor_link_" + std::to_string(instance);
+}
+
+bool GZBridge::subscribeBattery()
+{
+	// The LinearBatteryPlugin publishes on /model/<model>/battery/<battery name>/state; the name is the
+	// model's, so look the topic up. Its publisher is advertised when the model is created, and gz-transport
+	// discovery takes a moment.
+	static constexpr int DISCOVERY_ATTEMPTS = 20;
+	static constexpr useconds_t DISCOVERY_INTERVAL_US = 100'000;
+	const std::string prefix = "/model/" + _model_name + "/battery/";
+	const std::string suffix = "/state";
+
+	for (int attempt = 0; attempt < DISCOVERY_ATTEMPTS; attempt++) {
+		std::vector<std::string> topics;
+		_node.TopicList(topics);
+
+		for (const std::string &topic : topics) {
+			if ((topic.rfind(prefix, 0) == 0) && (topic.size() > prefix.size() + suffix.size())
+			    && (topic.compare(topic.size() - suffix.size(), suffix.size(), suffix) == 0)) {
+
+				if (!_node.Subscribe(topic, &GZBridge::batteryCallback, this)) {
+					PX4_WARN("failed to subscribe to %s", topic.c_str());
+					return false;
+				}
+
+				PX4_INFO("Subscribed to battery: %s", topic.c_str());
+				return true;
+			}
+		}
+
+		px4_usleep(DISCOVERY_INTERVAL_US);
+	}
+
+	// models without a battery: battery_simulator (SIM_BAT_DRAIN) can stand in
+	return true;
+}
+
+void GZBridge::batteryCallback(const gz::msgs::BatteryState &msg)
+{
+	// stamped like the IMU: the message's sim time, which the PX4 clock can marginally trail
+	const uint64_t timestamp_msg = msg.header().stamp().sec() * 1000000ULL + msg.header().stamp().nsec() / 1000ULL;
+	const hrt_abstime timestamp = math::min(static_cast<hrt_abstime>(timestamp_msg), hrt_absolute_time());
+
+	// the plugin publishes every physics step; the battery library filters at its sample interval
+	if (timestamp < _battery_last_update + BATTERY_SAMPLE_INTERVAL_US) {
+		return;
+	}
+
+	_battery_last_update = timestamp;
+	_battery.setConnected(true);
+	_battery.updateVoltage(static_cast<float>(msg.voltage()));
+	_battery.updateCurrent(static_cast<float>(msg.current()));
+	_battery.updateAndPublishBatteryStatus(timestamp);
 }
 
 bool GZBridge::subscribeAirspeed(bool required)

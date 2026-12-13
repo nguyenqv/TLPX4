@@ -51,6 +51,7 @@
 #include <lib/drivers/magnetometer/PX4Magnetometer.hpp>
 #include <lib/drivers/rangefinder/PX4Rangefinder.hpp>
 #include <lib/drivers/barometer/PX4Barometer.hpp>
+#include <lib/battery/battery.h>
 #include <lib/failure_injection/FailureInjection.hpp>
 #include <lib/geo/geo.h>
 
@@ -77,6 +78,7 @@
 #include <gz/msgs/fluid_pressure.pb.h>
 #include <gz/msgs/air_speed.pb.h>
 #include <gz/msgs/model.pb.h>
+#include <gz/msgs/battery_state.pb.h>
 #include <gz/msgs/odometry_with_covariance.pb.h>
 #include <gz/msgs/laserscan.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
@@ -124,6 +126,7 @@ private:
 	bool subscribeAirPressure(bool required);
 	bool subscribeNavsat(bool required);
 	bool subscribeOpticalFlow(bool required);
+	bool subscribeBattery();
 
 	void clockCallback(const gz::msgs::Clock &msg);
 	void airspeedCallback(const gz::msgs::AirSpeed &msg);
@@ -137,6 +140,7 @@ private:
 	static std::string lidarLinkName(uint8_t instance);
 	void laserScanCallback(const gz::msgs::LaserScan &msg);
 	void opticalFlowCallback(const px4::msgs::OpticalFlow &msg);
+	void batteryCallback(const gz::msgs::BatteryState &msg);
 	void magnetometerCallback(const gz::msgs::Magnetometer &msg, uint8_t instance_index);
 
 	static void rotateQuaternion(gz::math::Quaterniond &q_FRD_to_NED, const gz::math::Quaterniond q_FLU_to_ENU);
@@ -146,6 +150,12 @@ private:
 			 float &vel_north, float &vel_east, float &vel_down, uint8_t instance_index);
 
 	uORB::SubscriptionInterval                    _parameter_update_sub{ORB_ID(parameter_update), 1_s};
+
+	// A battery the model carries (gz LinearBatteryPlugin), reported through the battery library with the
+	// BAT1_* parameters. PX4's time-based battery_simulator must not run alongside it (SIM_BAT_DRAIN 0).
+	static constexpr uint32_t BATTERY_SAMPLE_INTERVAL_US = 10_ms;
+	Battery _battery{1, this, BATTERY_SAMPLE_INTERVAL_US, battery_status_s::SOURCE_POWER_MODULE};
+	hrt_abstime _battery_last_update{0};
 
 	// simulated sensors using the general-purpose driver wrappers
 	static constexpr uint8_t _MAX_GNSS_SENSORS = 2;

@@ -71,6 +71,7 @@ if (gz-transport_FOUND)
 			GZGimbal.hpp
 		DEPENDS
 		mathlib
+			battery
 			drivers_accelerometer
 			drivers_gyroscope
 			drivers_magnetometer
