@@ -66,6 +66,7 @@ void Ekf::controlFusionModes(const imuSample &imu_delayed)
 			}
 
 			set_constant_pos(system_flags_delayed.constant_pos);
+			set_held_by_contact(system_flags_delayed.held_by_contact);
 		}
 	}
 

@@ -292,6 +292,7 @@ struct systemFlagUpdate {
 	bool gnd_effect{false};
 	bool constant_pos{false};
 	bool in_transition{false};
+	bool held_by_contact{false}; ///< held still by a contact in the air (e.g. perched on a ceiling)
 };
 
 // Runtime fusion control. Populated by EKF2 module, read by EKF core.

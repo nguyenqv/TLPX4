@@ -77,6 +77,29 @@ bool ZeroVelocityUpdate::update(Ekf &ekf, const estimator::imuSample &imu_delaye
 
 			return true;
 		}
+
+		// Held still by a contact in the air (e.g. perched on a ceiling): the horizontal velocity is zero. Under
+		// velocity-only horizontal aiding (optical flow) the horizontal position's variance otherwise grows
+		// although the vehicle does not move. The vertical velocity is left free: it is what shows the contact
+		// letting go.
+		if (ekf.held_by_contact() && ekf.control_status_flags().in_air && ekf.control_status_flags().tilt_align) {
+			static constexpr float kHeldVelocityNoise = 0.02f; // [m/s]
+			const float obs_var = sq(kHeldVelocityNoise);
+
+			Ekf::VectorState state_correction;
+
+			for (unsigned i = 0; i < 2; i++) {
+				const float innovation = ekf.state().vel(i);
+				const float innov_var = ekf.getVelocityVariance()(i) + obs_var;
+				ekf.accumulateDirectStateMeasurement(innovation, innov_var, obs_var, State::vel.idx + i, state_correction);
+			}
+
+			ekf.applyStateCorrection(state_correction);
+
+			_time_last_fuse = imu_delayed.time_us;
+
+			return true;
+		}
 	}
 
 	return false;

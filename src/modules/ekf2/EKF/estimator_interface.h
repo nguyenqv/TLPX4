@@ -190,6 +190,10 @@ public:
 
 	void set_constant_pos(bool constant_pos) { _control_status.flags.constant_pos = constant_pos; }
 
+	// held still by a contact in the air (e.g. perched on a ceiling): the horizontal velocity is zero
+	void set_held_by_contact(bool held) { _held_by_contact = held; }
+	bool held_by_contact() const { return _held_by_contact; }
+
 	// return true if the attitude is usable
 	bool attitude_valid() const { return _control_status.flags.tilt_align; }
 
@@ -475,6 +479,8 @@ protected:
 #endif // CONFIG_EKF2_MAGNETOMETER
 
 	bool _external_wind_init{false};
+
+	bool _held_by_contact{false};
 
 	// this is the current status of the filter control modes
 	filter_control_status_u _control_status{};

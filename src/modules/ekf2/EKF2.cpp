@@ -2686,8 +2686,31 @@ void EKF2::UpdateRangeSample(ekf2_timestamps_s &ekf2_timestamps)
 
 void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 {
+	// held still by a contact in the air: perched on a ceiling by ceiling_perch (which publishes its status
+	// every cycle while it flies, so a silent one has stopped)
+	if (_ceiling_perch_status_sub.updated()) {
+		ceiling_perch_status_s ceiling_perch_status;
+
+		if (_ceiling_perch_status_sub.copy(&ceiling_perch_status)) {
+			_ceiling_perch_phase = ceiling_perch_status.phase;
+			_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
+		}
+	}
+
+	const bool held_by_contact = (_ceiling_perch_phase == ceiling_perch_status_s::PHASE_PERCHED)
+				     && (ekf2_timestamps.timestamp < _ceiling_perch_status_timestamp + 500_ms);
+	const bool held_changed = (held_by_contact != _held_by_contact);
+
+	if (held_changed) {
+		_held_by_contact = held_by_contact;
+
+		if (_instance == 0) {
+			PX4_INFO("%s", held_by_contact ? "held by a contact: zero horizontal velocity" : "no longer held by a contact");
+		}
+	}
+
 	// EKF system flags
-	if (_status_sub.updated() || _vehicle_land_detected_sub.updated()) {
+	if (_status_sub.updated() || _vehicle_land_detected_sub.updated() || held_changed) {
 
 		systemFlagUpdate flags{};
 		flags.time_us = ekf2_timestamps.timestamp;
@@ -2747,6 +2770,8 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 			flags.constant_pos |= (launch_detection_status.launch_detection_state ==
 					       launch_detection_status_s::STATE_WAITING_FOR_LAUNCH);
 		}
+
+		flags.held_by_contact = _held_by_contact;
 
 		_ekf.setSystemFlagData(flags);
 	}
