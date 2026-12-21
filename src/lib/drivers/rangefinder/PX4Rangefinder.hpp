@@ -74,6 +74,8 @@ public:
 	uint32_t get_device_id() { return _distance_sensor_pub.get().device_id; };
 
 private:
+	static constexpr float NO_TARGET_MARGIN{1.f}; ///< [m] beyond the maximum: an injected reading with no target
+
 	uORB::PublicationMultiData<distance_sensor_s> _distance_sensor_pub{ORB_ID(distance_sensor)};
 
 	failure_injection::Config _failure_config;

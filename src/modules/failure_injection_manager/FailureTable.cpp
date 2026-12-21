@@ -54,11 +54,16 @@ bool FailureTable::isSupported(uint8_t unit, uint8_t type)
 
 	case failure_injection_s::FAILURE_UNIT_SENSOR_MAG:
 	case failure_injection_s::FAILURE_UNIT_SENSOR_BARO:
-	case failure_injection_s::FAILURE_UNIT_SENSOR_DISTANCE_SENSOR:
 	case failure_injection_s::FAILURE_UNIT_SENSOR_VIO:
 		return type == failure_injection_s::FAILURE_TYPE_OK
 		       || type == failure_injection_s::FAILURE_TYPE_OFF
 		       || type == failure_injection_s::FAILURE_TYPE_STUCK;
+
+	case failure_injection_s::FAILURE_UNIT_SENSOR_DISTANCE_SENSOR:
+		return type == failure_injection_s::FAILURE_TYPE_OK
+		       || type == failure_injection_s::FAILURE_TYPE_OFF
+		       || type == failure_injection_s::FAILURE_TYPE_STUCK
+		       || type == failure_injection_s::FAILURE_TYPE_WRONG;  // no target (gz_bridge lidars)
 
 	case failure_injection_s::FAILURE_UNIT_SENSOR_GPS:
 	case failure_injection_s::FAILURE_UNIT_SENSOR_AIRSPEED:

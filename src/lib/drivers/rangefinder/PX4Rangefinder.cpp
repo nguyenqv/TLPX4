@@ -89,6 +89,13 @@ void PX4Rangefinder::update(const hrt_abstime &timestamp_sample, const float dis
 
 	_failure_config.update();
 
+	// Wrong: a reading with no target, beyond the maximum and invalid
+	if (_failure_config.mode(failure_injection_s::FAILURE_UNIT_SENSOR_DISTANCE_SENSOR,
+				 _distance_sensor_pub.get_instance() + 1) == failure_injection::Mode::Wrong) {
+		report.current_distance = report.max_distance + NO_TARGET_MARGIN;
+		report.signal_quality = 0;
+	}
+
 	if (!failure_injection::process(_failure_config, failure_injection_s::FAILURE_UNIT_SENSOR_DISTANCE_SENSOR,
 					_distance_sensor_pub.get_instance(), report, _stuck)) {
 		return;
