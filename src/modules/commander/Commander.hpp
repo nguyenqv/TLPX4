@@ -322,6 +322,7 @@ private:
 
 	uORB::SubscriptionData<mission_result_s>		_mission_result_sub{ORB_ID(mission_result)};
 	uORB::SubscriptionData<offboard_control_mode_s>		_offboard_control_mode_sub{ORB_ID(offboard_control_mode)};
+	uint8_t _offboard_setpoint_types{0}; ///< offboard_control_mode flags, as bits, for publishing the control mode when they change
 	uORB::SubscriptionData<position_setpoint_triplet_s>	_position_setpoint_triplet_sub{ORB_ID(position_setpoint_triplet)};
 
 	// Publications

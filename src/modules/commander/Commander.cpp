@@ -3265,6 +3265,25 @@ void Commander::offboardControlCheck()
 			// Run arming checks immediately to allow for offboard mode activation
 			_status_changed = true;
 		}
+
+		// In offboard the setpoint type selects the controllers: publish the control mode when it changes, not at
+		// the next 2 Hz update, which reached the controllers up to 0.5 s late
+		const offboard_control_mode_s &offboard_control_mode = _offboard_control_mode_sub.get();
+		const uint8_t setpoint_types = static_cast<uint8_t>(offboard_control_mode.position
+					       | (offboard_control_mode.velocity << 1)
+					       | (offboard_control_mode.acceleration << 2)
+					       | (offboard_control_mode.attitude << 3)
+					       | (offboard_control_mode.body_rate << 4)
+					       | (offboard_control_mode.thrust_and_torque << 5)
+					       | (offboard_control_mode.direct_actuator << 6));
+
+		if (setpoint_types != _offboard_setpoint_types) {
+			_offboard_setpoint_types = setpoint_types;
+
+			if (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_OFFBOARD) {
+				updateControlMode();
+			}
+		}
 	}
 }
 
