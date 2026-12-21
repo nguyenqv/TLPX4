@@ -5,7 +5,7 @@ parameters:
     PERCH_HOVER_ALT:
       description:
         short: Take-off height
-        long: Height above the take-off point before the climb, when the perch starts on the ground.
+        long: Height above the take-off point before the climb, when the perch starts on the ground. Lowered to stay PERCH_CREEP_GAP and 0.1 m below a ceiling the upward distance sensor reads at the start.
       type: float
       default: 1.2
       min: 0.3
@@ -27,6 +27,7 @@ parameters:
     PERCH_CREEP_GAP:
       description:
         short: Gap at which the creep starts
+        long: Must leave room to slow down from the climb, at least half a second of PERCH_CLIMB_VEL and 0.05 m, or the perch does not start.
       type: float
       default: 0.30
       min: 0.05
@@ -37,10 +38,10 @@ parameters:
     PERCH_CREEP_VEL:
       description:
         short: Creep speed to contact
-        long: Final upward speed until contact. Suction near a ceiling can pull the vehicle on faster.
+        long: Final upward speed until contact, lowered when the upward distance sensor sees the gap closing faster. Suction near a ceiling can pull the vehicle on faster. Contact is called below 0.02 m/s.
       type: float
       default: 0.10
-      min: 0.02
+      min: 0.05
       max: 0.5
       decimal: 2
       increment: 0.01
@@ -56,17 +57,16 @@ parameters:
       decimal: 4
       increment: 0.001
       unit: m
-    PERCH_THR_HOLD:
+    PERCH_HOLD_FRAC:
       description:
-        short: Collective thrust on the ceiling
-        long: Thrust reached in 1 s from the thrust at contact once perched, then the feed-forward of the rotor speed hold (PERCH_SPD_HOLD), or held open-loop when that is disabled. Must stay above the thrust at which the vehicle falls off.
+        short: Collective thrust on the ceiling, of hover
+        long: Fraction of the hover thrust (measured in the climb, else the hover thrust estimator's). Reached in 1 s from the thrust at contact once perched, then the feed-forward of the rotor speed hold (PERCH_SPD_HOLD), or held open-loop when that is disabled. Must stay above the thrust at which the vehicle falls off.
       type: float
-      default: 0.49
-      min: 0.0
-      max: 1.0
+      default: 0.70
+      min: 0.4
+      max: 1.5
       decimal: 2
       increment: 0.01
-      unit: norm
     PERCH_HOLD_T:
       description:
         short: Time on the ceiling
@@ -78,45 +78,45 @@ parameters:
       decimal: 1
       increment: 1.0
       unit: s
-    PERCH_THR_REL:
+    PERCH_REL_FRAC:
       description:
-        short: Release thrust
-        long: Thrust below the holding thrust that lets the vehicle drop off the ceiling.
+        short: Release thrust, of hover
+        long: Fraction of the hover thrust that lets the vehicle drop off the ceiling; below PERCH_HOLD_FRAC. Not let go within 0.1 s after PERCH_REL_T (the gap reading under 10 mm and no fall), the thrust steps down by 0.1 of hover every 0.2 s to 0.3; still held, the vehicle holds on again and tries again after 5 s.
       type: float
-      default: 0.36
-      min: 0.0
+      default: 0.45
+      min: 0.3
       max: 1.0
       decimal: 2
       increment: 0.01
-      unit: norm
     PERCH_REL_T:
       description:
-        short: Release duration
+        short: Least release duration
+        long: Time at the release thrust before the brake, once the vehicle has let go.
       type: float
       default: 0.2
-      min: 0.05
-      max: 2.0
+      min: 0.1
+      max: 0.5
       decimal: 2
       increment: 0.05
       unit: s
-    PERCH_THR_BRAKE:
+    PERCH_BRK_FRAC:
       description:
-        short: Brake thrust after the release
-        long: Thrust held after the release, on attitude setpoints, before position control takes over. Near hover, so the attitude setpoint held while the control mode changes does not let the vehicle fall.
+        short: Brake thrust after the release, of hover
+        long: Fraction of the hover thrust, the feed-forward of the brake that stops the fall on attitude setpoints before position control takes over; the brake adds 0.4 of hover per m/s of fall.
       type: float
-      default: 0.64
-      min: 0.0
-      max: 1.0
+      default: 1.04
+      min: 0.9
+      max: 1.5
       decimal: 2
       increment: 0.01
-      unit: norm
     PERCH_BRAKE_T:
       description:
-        short: Brake duration
+        short: Longest brake
+        long: The brake ends earlier once the fall has stopped, after 0.3 s.
       type: float
       default: 0.6
-      min: 0.0
-      max: 3.0
+      min: 0.3
+      max: 1.5
       decimal: 2
       increment: 0.1
       unit: s
@@ -145,7 +145,7 @@ parameters:
     PERCH_SPD_HOLD:
       description:
         short: Rotor speed on the ceiling
-        long: Mean rotor speed held while perched, as a fraction of the mean measured in the climb, from ESC speed telemetry, so the hold does not sag with the battery voltage. Without ESC telemetry the thrust is held open-loop. Set to 0 to hold PERCH_THR_HOLD open-loop.
+        long: Mean rotor speed held while perched, as a fraction of the mean measured in the climb, from ESC speed telemetry, so the hold does not sag with the battery voltage. Without ESC telemetry the thrust is held open-loop; losing it while perched holds the last thrust. Set to 0 to hold PERCH_HOLD_FRAC open-loop.
       type: float
       default: 0.85
       min: 0.0
@@ -156,7 +156,7 @@ parameters:
     PERCH_TOPUP_GAP:
       description:
         short: Gap that triggers a thrust top-up
-        long: While perched, a gap above this (or a downward speed above 0.1 m/s) raises the thrust to the thrust at contact until the gap closes, and raises the hold by 0.02. Keep it below the 10 mm gap that calls the vehicle detached. Set to 0 to disable.
+        long: While perched, a gap above this (or a downward speed above 0.1 m/s) raises the thrust to the thrust at contact until the gap closes, and raises the hold by 0.02 of the climb's rotor speed (0.03 of hover open-loop). Keep it below the 10 mm gap that calls the vehicle detached. Set to 0 to disable.
       type: float
       default: 0.005
       min: 0.0
@@ -167,7 +167,7 @@ parameters:
     PERCH_SEAL_DROP:
       description:
         short: Rotor slow-down that means the seal leaks
-        long: While perched, a mean rotor speed this far below the speed loop's target (on fixed thrust, below its own slow average) for 20 ms is read as a leak in the seal and tops the thrust up as for PERCH_TOPUP_GAP. Fraction of the climb's rotor speed. Needs ESC speed telemetry. Set to 0 to disable.
+        long: While perched, a mean rotor speed this far below the speed held (on fixed thrust, below its own slow average) for 20 ms is read as a leak in the seal and tops the thrust up as for PERCH_TOPUP_GAP. Fraction of the climb's rotor speed. Needs ESC speed telemetry. Set to 0 to disable.
       type: float
       default: 0.025
       min: 0.0

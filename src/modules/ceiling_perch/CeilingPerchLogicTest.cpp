@@ -421,3 +421,716 @@ TEST(CeilingPerchLogic, ProbeIgnoresALeakWhileSettling)
 	EXPECT_EQ(probe.state(), SpeedProbe::State::Settling);
 	EXPECT_FLOAT_EQ(target, 0.85f);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The hold on the ceiling, against a small model of the vehicle under a ceiling
+
+namespace
+{
+constexpr float CONTACT_THRUST = 1.2f; // [hover fractions]
+constexpr float BUMP = 0.3f;           // [weights] downward push of a bump
+constexpr float BUMP_TIME = 0.05f;     // [s]
+
+// A vehicle under a flat ceiling, forces in units of its weight: thrust (hover fractions, through a motor lag),
+// a suction that pulls it up near the ceiling, and the ceiling's contact. Rotor speed in fractions of the hover
+// speed: thrust goes with its square, and sealed the rotors turn faster on the same thrust (unloaded).
+struct CeilingPlant {
+	float suction{0.55f};         // [weights] sealed: holds on any thrust above 0.45
+	float suction_decay{0.003f};  // [m] gap over which the suction falls by e
+	float unload{1.2f};           // rotor speed sealed over that in free air, on the same thrust
+	float unload_decay{0.001f};   // [m]
+	float motor_time{0.03f};      // [s]
+	float gap{0.f};               // [m]
+	float down_speed{0.f};        // [m/s]
+	float thrust{1.f};            // thrust the rotors give, after the motor lag [hover fractions]
+	float rotor_speed{1.2f};      // [fraction of the hover speed]
+
+	void step(float dt, float thrust_command, float push = 0.f)
+	{
+		thrust += (thrust_command - thrust) * dt / (motor_time + dt);
+		const float pull = suction * std::exp(-gap / suction_decay);
+		float accel = GRAVITY * (1.f + push - thrust - pull); // down positive
+
+		if ((gap <= 0.f) && (accel <= 0.f) && (down_speed <= 0.f)) { // pressed on the ceiling
+			accel = 0.f;
+			down_speed = 0.f;
+		}
+
+		down_speed += accel * dt;
+		gap += down_speed * dt;
+
+		if (gap < 0.f) {
+			gap = 0.f;
+			down_speed = (down_speed < 0.f) ? 0.f : down_speed;
+		}
+
+		rotor_speed = std::sqrt(thrust > 0.f ? thrust : 0.f) * (1.f + (unload - 1.f) * std::exp(-gap / unload_decay));
+	}
+};
+
+struct HoldRun {
+	PerchHold hold{};
+	CeilingPlant plant{};
+	float t{0.f};
+	float thrust{NAN};
+	int detached{0};
+	int speed_lost_events{0};
+
+	void start(const PerchHold::Config &config)
+	{
+		// contact: the creep pressed the top on with more than hover thrust, the rotors already unloaded
+		plant.step(DT, CONTACT_THRUST);
+		hold.start(config, CONTACT_THRUST, plant.rotor_speed);
+	}
+
+	void run(float until, float push = 0.f, bool telemetry = true)
+	{
+		while (t < until) {
+			PerchHold::Input in{};
+			in.time = t;
+			in.speed = telemetry ? plant.rotor_speed : NAN;
+			in.thrust = plant.thrust;
+			in.gap_valid = true;
+			in.gap = plant.gap;
+			in.down_speed_valid = true;
+			in.down_speed = plant.down_speed;
+			thrust = hold.update(in);
+			detached += (hold.events() & PerchHold::EVENT_DETACHED) ? 1 : 0;
+			speed_lost_events += (hold.events() & PerchHold::EVENT_SPEED_LOST) ? 1 : 0;
+			plant.step(DT, thrust, push);
+			t += DT;
+		}
+	}
+};
+
+PerchHold::Config speedHold(float target = 0.85f)
+{
+	PerchHold::Config config{};
+	config.hold = 0.8f;
+	config.speed_target = target;
+	return config;
+}
+} // namespace
+
+TEST(CeilingPerchLogic, HoldSettlesOnTheSpeedTarget)
+{
+	HoldRun run;
+	run.start(speedHold());
+	run.run(15.f);
+	EXPECT_NEAR(run.plant.rotor_speed, 0.85f, 0.005f);
+	// sealed the rotors turn 1.2 times as fast: (0.85 / 1.2)^2 of hover holds that speed
+	EXPECT_NEAR(run.thrust, 0.85f * 0.85f / 1.44f, 0.01f);
+	EXPECT_EQ(run.hold.topups(), 0);
+	EXPECT_EQ(run.hold.sealLeaks(), 0);
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_LT(run.plant.gap, 0.0005f);
+	EXPECT_NEAR(run.hold.unload(), 1.2f, 0.05f);
+}
+
+TEST(CeilingPerchLogic, HoldTopsUpOnceAfterABump)
+{
+	HoldRun run;
+	run.start(speedHold());
+	run.run(8.f);
+	run.run(8.f + BUMP_TIME, BUMP); // a bump pulls the top off the ceiling
+	EXPECT_GT(run.plant.gap, 0.001f);
+	run.run(60.f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_LE(run.hold.sealLeaks(), 1); // the leak the bump caused, if the rotors saw it first
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_LT(run.plant.gap, 0.0005f);
+	// the hold was raised by one step
+	EXPECT_NEAR(run.hold.speedTarget(), 0.85f + PerchHold::TOPUP_STEP, 1e-5f);
+	EXPECT_NEAR(run.plant.rotor_speed, 0.87f, 0.005f);
+}
+
+TEST(CeilingPerchLogic, HoldTopsUpUntilTheSpeedHolds)
+{
+	// the seal weakens (a rougher patch of ceiling) below what the held speed needs: it leaks, and each top-up
+	// raises the held speed until it holds. Regression: when a top-up ended the loop resumed where it was, its
+	// proportional term on the rotors' speed from the top-up kicked the thrust down, and the seal leaked again
+	// while the seal monitor waited (top-ups followed each other, 317 in one flight; here the vehicle falls off)
+	HoldRun run;
+	run.start(speedHold());
+	run.run(5.f);
+	run.plant.suction = 0.45f; // holds above 0.55 of hover: 1.2 sqrt(0.55) = 0.89 of the hover speed
+	run.run(60.f);
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_GE(run.hold.topups(), 1);
+	EXPECT_LE(run.hold.topups(), 4);
+	EXPECT_GE(run.hold.speedTarget(), 0.89f);
+	EXPECT_LT(run.plant.gap, 0.0005f);
+}
+
+TEST(CeilingPerchLogic, HoldKeepsTheLastThrustWhenTelemetryIsLost)
+{
+	// regression: losing ESC telemetry stepped the thrust to the feed-forward, dropping the loop's correction
+	HoldRun run;
+	run.start(speedHold());
+	run.run(10.f);
+	const float settled = run.thrust;
+	ASSERT_GT(std::fabs(settled - 0.8f), 0.1f); // the loop's correction is large
+	run.run(20.f, 0.f, false);
+	EXPECT_FLOAT_EQ(run.thrust, settled);
+	EXPECT_EQ(run.speed_lost_events, 1);
+	EXPECT_TRUE(run.hold.speedLost());
+	EXPECT_EQ(run.detached, 0);
+	// and back on the loop once it returns
+	run.run(30.f);
+	EXPECT_FALSE(run.hold.speedLost());
+	EXPECT_NEAR(run.plant.rotor_speed, 0.85f, 0.005f);
+}
+
+TEST(CeilingPerchLogic, HoldOpenLoopWithoutTelemetry)
+{
+	// no ESC telemetry from contact: from the thrust at contact to the hold thrust, and each top-up adds a step
+	HoldRun run;
+	PerchHold::Config config = speedHold();
+	config.speed_target = NAN;
+	run.start(config);
+	run.run(5.f, 0.f, false);
+	EXPECT_FALSE(run.hold.closedLoop());
+	EXPECT_FLOAT_EQ(run.thrust, 0.8f);
+	run.run(5.f + BUMP_TIME, 2.f * BUMP, false); // the hold thrust leaves more margin: a harder bump
+	run.run(15.f, 0.f, false);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_FLOAT_EQ(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST);
+	EXPECT_EQ(run.speed_lost_events, 0);
+}
+
+TEST(CeilingPerchLogic, HoldProbeWaitsDuringATopUp)
+{
+	// regression: the probe kept lowering the held speed while a top-up overrode the thrust
+	PerchHold hold;
+	PerchHold::Config config = speedHold();
+	config.probe = true;
+	hold.start(config, 1.f, 1.2f);
+	PerchHold::Input in{};
+	in.gap_valid = true;
+	in.gap = 0.f;
+	in.speed = 0.85f;
+
+	for (in.time = 0.f; in.time < 6.f; in.time += DT) {
+		hold.update(in);
+	}
+
+	ASSERT_EQ(hold.probeState(), SpeedProbe::State::Probing);
+	// the gap opens and stays open (a sensor that cannot read the seal, say): one top-up, which never ends
+	in.gap = 0.006f;
+
+	for (; in.time < 6.2f; in.time += DT) {
+		hold.update(in);
+	}
+
+	ASSERT_TRUE(hold.topupActive());
+	ASSERT_EQ(hold.probeState(), SpeedProbe::State::Done); // the top-up was the probe's leak
+	const float target = hold.speedTarget();
+
+	for (; in.time < 30.f; in.time += DT) {
+		hold.update(in);
+	}
+
+	EXPECT_FLOAT_EQ(hold.speedTarget(), target);
+}
+
+TEST(CeilingPerchLogic, HoldProbePausedWhileTopUpThenResumes)
+{
+	PerchHold hold;
+	PerchHold::Config config = speedHold();
+	config.probe = true;
+	hold.start(config, 1.f, 1.2f);
+	PerchHold::Input in{};
+	in.gap_valid = true;
+	in.gap = 0.f;
+	in.speed = 0.85f;
+
+	for (in.time = 0.f; in.time < 2.5f; in.time += DT) { // still settling
+		hold.update(in);
+	}
+
+	// a top-up while the probe settles: the held speed rises a step, and the probe has not started
+	in.gap = 0.006f;
+
+	for (; in.time < 2.7f; in.time += DT) {
+		hold.update(in);
+	}
+
+	ASSERT_TRUE(hold.topupActive());
+	in.gap = 0.f;
+
+	for (; hold.topupActive() && (in.time < 3.5f); in.time += DT) {
+		hold.update(in);
+	}
+
+	ASSERT_FALSE(hold.topupActive());
+	EXPECT_NEAR(hold.speedTarget(), 0.87f, 0.001f);
+	// then lowers at its rate (0.005 a second), without a jump for the time the top-up took
+	const float before = hold.speedTarget();
+	const float from = in.time;
+
+	for (; in.time < 5.f; in.time += DT) {
+		hold.update(in);
+	}
+
+	EXPECT_EQ(hold.probeState(), SpeedProbe::State::Probing);
+	EXPECT_GE(hold.speedTarget(), before - 0.005f * (in.time - from) - 1e-4f);
+	EXPECT_LT(hold.speedTarget(), before);
+}
+
+TEST(CeilingPerchLogic, HoldDetachesOnAGap)
+{
+	PerchHold hold;
+	hold.start(speedHold(), 1.f, 1.2f);
+	PerchHold::Input in{};
+	in.gap_valid = true;
+	in.gap = 0.f;
+	in.speed = 0.85f;
+	bool detached = false;
+
+	for (in.time = 0.f; in.time < 5.f; in.time += DT) {
+		in.gap = (in.time > 4.f) ? 0.015f : 0.f;
+		hold.update(in);
+		detached |= (hold.events() & PerchHold::EVENT_DETACHED) != 0;
+	}
+
+	EXPECT_TRUE(detached);
+}
+
+TEST(CeilingPerchLogic, HoldDownSpeedNeedsValidity)
+{
+	PerchHold hold;
+	hold.start(speedHold(), 1.f, 1.2f);
+	PerchHold::Input in{};
+	in.gap_valid = true;
+	in.gap = 0.f;
+	in.speed = 0.85f;
+
+	// an invalid estimate reading 1 m/s down: no top-up, no detachment
+	in.down_speed_valid = false;
+	in.down_speed = 1.f;
+	bool detached = false;
+
+	for (in.time = 0.f; in.time < 3.f; in.time += DT) {
+		hold.update(in);
+		detached |= (hold.events() & PerchHold::EVENT_DETACHED) != 0;
+	}
+
+	EXPECT_EQ(hold.topups(), 0);
+	EXPECT_FALSE(detached);
+
+	// valid: one sample above 0.1 m/s down tops up at once (a late top-up loses the seal)
+	in.down_speed_valid = true;
+	in.down_speed = 0.15f;
+	hold.update(in);
+	EXPECT_EQ(hold.topups(), 1);
+
+	// but a detachment needs the fall to last 0.1 s
+	in.down_speed = 0.5f;
+
+	for (in.time += DT; in.time < 3.05f; in.time += DT) {
+		hold.update(in);
+		detached |= (hold.events() & PerchHold::EVENT_DETACHED) != 0;
+	}
+
+	EXPECT_FALSE(detached);
+}
+
+TEST(CeilingPerchLogic, HoldResumesFromTheReleaseThrust)
+{
+	HoldRun run;
+	run.plant.suction = 0.8f; // holds on any thrust above 0.2: a release at 0.3 does not let go
+	run.start(speedHold());
+	run.run(10.f);
+	const float settled = run.thrust;
+	// a release that did not let go ended on 0.3 of hover
+	run.hold.resume(run.t, 0.3f);
+	run.run(run.t + DT);
+	EXPECT_LT(run.thrust, 0.35f);
+	run.run(run.t + 2.f);
+	EXPECT_NEAR(run.thrust, settled, 0.02f);
+	EXPECT_EQ(run.detached, 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The release
+
+namespace
+{
+// a release from 0.59 of hover, stepping down by 0.1 to 0.3
+Release::Config releaseConfig()
+{
+	Release::Config config{};
+	config.thrust = 0.59f;
+	return config;
+}
+
+Release::State releaseUntil(Release &release, float &t, float until, bool sensor_alive, bool gap_valid, float gap,
+			    bool speed_valid, float down_speed)
+{
+	Release::State state = release.state();
+
+	for (; (t < until) && (state == Release::State::Releasing); t += DT) {
+		state = release.update(t, sensor_alive, gap_valid, gap, speed_valid, down_speed);
+	}
+
+	return state;
+}
+} // namespace
+
+TEST(CeilingPerchLogic, ReleaseLetsGoOnTheGap)
+{
+	Release release;
+	release.start(releaseConfig(), 0.f);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(release, t, 0.1f, true, true, 0.f, true, 0.f), Release::State::Releasing);
+	// the gap opens at 0.1 s: let go, the brake after the release's least time
+	EXPECT_EQ(releaseUntil(release, t, 0.19f, true, true, 0.012f, true, 0.f), Release::State::Releasing);
+	EXPECT_EQ(releaseUntil(release, t, 1.f, true, true, 0.012f, true, 0.f), Release::State::LetGo);
+	EXPECT_NEAR(t, 0.2f, 1.5f * DT);
+	EXPECT_FLOAT_EQ(release.thrust(), 0.59f);
+	EXPECT_FALSE(release.timed());
+}
+
+TEST(CeilingPerchLogic, ReleaseLetsGoOnTheFallNotOnTheBias)
+{
+	// the estimate reads 0.5 m/s down while attached: that is its bias, not a fall
+	Release release;
+	release.start(releaseConfig(), 0.5f);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(release, t, 0.29f, true, false, NAN, true, 0.5f), Release::State::Releasing);
+	// falling: 0.15 m/s gained
+	EXPECT_EQ(releaseUntil(release, t, 1.f, true, false, NAN, true, 0.65f), Release::State::LetGo);
+	EXPECT_NEAR(t, 0.29f + 0.05f, 2.f * DT);
+}
+
+TEST(CeilingPerchLogic, ReleaseStepsDownThenGivesUp)
+{
+	// regression: the release and brake ran for fixed times and assumed the vehicle had let go
+	Release release;
+	release.start(releaseConfig(), 0.f);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(release, t, 0.3f, true, true, 0.f, true, 0.f), Release::State::Releasing);
+	EXPECT_FLOAT_EQ(release.thrust(), 0.59f);
+	releaseUntil(release, t, 0.4f, true, true, 0.f, true, 0.f);
+	EXPECT_NEAR(release.thrust(), 0.49f, 1e-5f);
+	releaseUntil(release, t, 0.6f, true, true, 0.f, true, 0.f);
+	EXPECT_NEAR(release.thrust(), 0.39f, 1e-5f);
+	releaseUntil(release, t, 0.8f, true, true, 0.f, true, 0.f);
+	EXPECT_NEAR(release.thrust(), 0.3f, 1e-5f);
+	EXPECT_EQ(releaseUntil(release, t, 2.f, true, true, 0.f, true, 0.f), Release::State::Held);
+	EXPECT_NEAR(t, 0.9f, 3.5f * DT); // 0.2 s on the floor, reached at the third step
+}
+
+TEST(CeilingPerchLogic, ReleaseStepsDownUntilItLetsGo)
+{
+	Release release;
+	release.start(releaseConfig(), 0.f);
+	float t = 0.f;
+	releaseUntil(release, t, 0.45f, true, true, 0.f, true, 0.f);
+	EXPECT_EQ(releaseUntil(release, t, 1.f, true, true, 0.015f, true, 0.f), Release::State::LetGo);
+	EXPECT_NEAR(release.thrust(), 0.49f, 1e-5f);
+}
+
+TEST(CeilingPerchLogic, ReleaseByTimeWithoutSensors)
+{
+	Release release;
+	release.start(releaseConfig(), NAN);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(release, t, 1.f, false, false, NAN, false, NAN), Release::State::LetGo);
+	EXPECT_NEAR(t, 0.2f, 1.5f * DT);
+	EXPECT_TRUE(release.timed());
+	EXPECT_FLOAT_EQ(release.thrust(), 0.59f);
+}
+
+TEST(CeilingPerchLogic, ReleaseOutOfRangeSensorStillConfirms)
+{
+	// a sensor that cannot read while sealed (minimum range above the gap) is alive: the release waits for it to
+	// read the gap, or for the fall
+	Release release;
+	release.start(releaseConfig(), 0.f);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(release, t, 0.25f, true, false, NAN, false, NAN), Release::State::Releasing);
+	EXPECT_EQ(releaseUntil(release, t, 1.f, true, true, 0.03f, false, NAN), Release::State::LetGo);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The brake
+
+namespace
+{
+struct BrakeRun {
+	Brake brake{};
+	float hover{1.f};       // true hover thrust [fractions of the reference]
+	float down_speed{0.6f}; // [m/s] at the start
+	float drop{0.05f};      // [m] below the ceiling
+	float t{0.f};
+	float thrust{NAN};
+	float max_thrust{0.f};
+
+	void run(float down_speed_reference = 0.f)
+	{
+		while (!brake.done() && (t < 5.f)) {
+			const float force = GRAVITY * (std::isfinite(thrust) ? thrust : 1.f) / hover;
+			thrust = brake.update(t, true, down_speed + down_speed_reference, drop,
+					      std::isfinite(thrust) ? thrust : 1.f, force);
+			max_thrust = (thrust > max_thrust) ? thrust : max_thrust;
+			down_speed += GRAVITY * (1.f - thrust / hover) * DT;
+			drop += down_speed * DT;
+			t += DT;
+		}
+	}
+};
+} // namespace
+
+TEST(CeilingPerchLogic, BrakeArrestsTheFall)
+{
+	BrakeRun run;
+	run.brake.start(Brake::Config{}, 0.f);
+	run.run();
+	EXPECT_TRUE(run.brake.done());
+	EXPECT_LT(run.t, 0.6f + DT);
+	EXPECT_LT(std::fabs(run.down_speed), 0.15f);
+	EXPECT_LE(run.max_thrust, 1.8f);
+	EXPECT_GT(run.max_thrust, 1.2f);
+}
+
+TEST(CeilingPerchLogic, BrakeMeasuresTheHoverThrust)
+{
+	// the pack has sagged: hover takes 1.1 times the reference
+	BrakeRun run;
+	run.hover = 1.1f;
+	run.brake.start(Brake::Config{}, 0.f);
+	run.run();
+	EXPECT_NEAR(run.brake.hover(), 1.1f, 0.01f);
+}
+
+TEST(CeilingPerchLogic, BrakeDoesNotMeasureOnTheCeiling)
+{
+	// regression: a brake run while still sealed measured the hover thrust on the ceiling
+	Brake brake;
+	brake.start(Brake::Config{}, 0.f);
+
+	for (float t = 0.f; !brake.done(); t += DT) {
+		brake.update(t, true, 0.f, 0.f, 1.04f, GRAVITY);
+	}
+
+	EXPECT_FALSE(std::isfinite(brake.hover()));
+}
+
+TEST(CeilingPerchLogic, BrakeIgnoresTheSpeedEstimatesBias)
+{
+	// the estimate read 0.5 m/s down while attached: braking on it would drive the vehicle back up
+	BrakeRun run;
+	run.brake.start(Brake::Config{}, 0.5f);
+	run.run(0.5f);
+	EXPECT_LT(std::fabs(run.down_speed), 0.15f);
+	EXPECT_LT(run.max_thrust, 1.4f);
+}
+
+TEST(CeilingPerchLogic, BrakeOpenLoopWithoutSpeed)
+{
+	Brake brake;
+	brake.start(Brake::Config{}, 0.f);
+	float t = 0.f;
+	float thrust = NAN;
+
+	for (; !brake.done(); t += DT) {
+		thrust = brake.update(t, false, NAN, 0.1f, 1.04f, GRAVITY / 1.04f);
+	}
+
+	EXPECT_FLOAT_EQ(thrust, 1.04f);
+	EXPECT_NEAR(t, 0.6f, 2.5f * DT);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The checks on the way up
+
+namespace
+{
+// noise from a fixed sequence, uniform in [-1, 1]
+float noise(unsigned &state)
+{
+	state = state * 1664525u + 1013904223u;
+	return static_cast<float>(state >> 8) / static_cast<float>(1u << 24) * 2.f - 1.f;
+}
+} // namespace
+
+TEST(CeilingPerchLogic, SpeedBiasZeroWhenTheEstimateAgrees)
+{
+	// a downward VL53L1X: 15 Hz, 30 mm of noise (uniform, sd 17 mm)
+	SpeedBias bias;
+	unsigned seed = 1;
+	float height = 0.f;
+	float t = 0.f;
+	float next_reading = 0.f;
+	float worst = 0.f;
+
+	while (t < 30.f) {
+		const float climb = 0.3f * std::sin(0.5f * t); // up and down
+		height += climb * DT;
+		bias.integrate(DT, climb, true);
+
+		if (t >= next_reading) {
+			bias.reading(height + 0.03f * noise(seed));
+			next_reading += 1.f / 15.f;
+		}
+
+		if (bias.valid()) {
+			worst = (std::fabs(bias.bias()) > worst) ? std::fabs(bias.bias()) : worst;
+		}
+
+		t += DT;
+	}
+
+	EXPECT_TRUE(bias.valid());
+	EXPECT_LT(worst, 0.03f);
+}
+
+TEST(CeilingPerchLogic, SpeedBiasFindsTheBias)
+{
+	// the estimate reads 0.7 m/s more descent than there is, as the nano's did after take-off
+	SpeedBias bias;
+	unsigned seed = 2;
+	float t = 0.f;
+	float next_reading = 0.f;
+
+	while (t < 12.f) {
+		bias.integrate(DT, -0.7f, true); // the vehicle hovers
+		EXPECT_EQ(bias.valid(), std::isfinite(bias.bias()));
+
+		if (t >= next_reading) {
+			bias.reading(0.03f * noise(seed));
+			next_reading += 1.f / 15.f;
+		}
+
+		t += DT;
+	}
+
+	ASSERT_TRUE(bias.valid());
+	EXPECT_NEAR(bias.bias(), -0.7f, 0.05f);
+}
+
+TEST(CeilingPerchLogic, SpeedBiasStartsAgainWithoutReadings)
+{
+	SpeedBias bias;
+
+	for (float t = 0.f; t < 6.f; t += DT) {
+		bias.integrate(DT, 0.f, true);
+		bias.reading(0.f);
+	}
+
+	ASSERT_TRUE(bias.valid());
+
+	for (float t = 0.f; t < 0.6f; t += DT) {
+		bias.integrate(DT, 0.f, true);
+	}
+
+	EXPECT_FALSE(bias.valid());
+	bias.integrate(DT, 0.f, true);
+	bias.reading(0.f);
+	EXPECT_FALSE(bias.valid());
+
+	// and with an invalid estimate
+	for (float t = 0.f; t < 6.f; t += DT) {
+		bias.integrate(DT, 0.f, true);
+		bias.reading(0.f);
+	}
+
+	ASSERT_TRUE(bias.valid());
+	bias.integrate(DT, 0.f, false);
+	EXPECT_FALSE(bias.valid());
+}
+
+TEST(CeilingPerchLogic, StallWhenPushingWithoutClimbing)
+{
+	StallDetector stall;
+	float t = 0.f;
+	bool stalled = false;
+
+	// climbing on hover thrust: no stall
+	for (; t < 2.f; t += DT) {
+		stalled |= stall.update(t, 0.35f, 0.35f, 1.05f);
+	}
+
+	EXPECT_FALSE(stalled);
+
+	// stopped, thrust up: a stall after 0.5 s
+	const float stop = t;
+
+	for (; !stalled && (t < 5.f); t += DT) {
+		stalled = stall.update(t, 0.35f, 0.f, 1.3f);
+	}
+
+	EXPECT_TRUE(stalled);
+	EXPECT_NEAR(t - stop, 0.5f, 2.f * DT);
+
+	// no climb commanded, or an invalid speed estimate: no stall
+	stall.reset();
+	stalled = false;
+
+	for (t = 0.f; t < 2.f; t += DT) {
+		stalled |= stall.update(t, 0.f, 0.f, 1.3f);
+		stalled |= stall.update(t, 0.35f, NAN, 1.3f);
+	}
+
+	EXPECT_FALSE(stalled);
+}
+
+TEST(CeilingPerchLogic, StickTakeover)
+{
+	StickTakeover sticks;
+	bool takeover = false;
+	float t = 0.f;
+
+	// centred sticks, throttle at mid: nothing
+	for (; t < 1.f; t += DT) {
+		takeover |= sticks.update(t, true, 0.f, 0.1f, -0.1f, 0.f);
+	}
+
+	EXPECT_FALSE(takeover);
+
+	// a brief flick: nothing
+	for (; t < 1.05f; t += DT) {
+		takeover |= sticks.update(t, true, 0.7f, 0.f, 0.f, 0.f);
+	}
+
+	for (; t < 1.5f; t += DT) {
+		takeover |= sticks.update(t, true, 0.f, 0.f, 0.f, 0.f);
+	}
+
+	EXPECT_FALSE(takeover);
+
+	// pitch held over half: a takeover
+	for (; t < 1.7f; t += DT) {
+		takeover |= sticks.update(t, true, 0.f, -0.6f, 0.f, 0.f);
+	}
+
+	EXPECT_TRUE(takeover);
+
+	// the throttle moved from where it started
+	sticks.reset();
+	takeover = false;
+
+	for (t = 0.f; t < 1.f; t += DT) {
+		takeover |= sticks.update(t, true, 0.f, 0.f, 0.f, -1.f); // throttle at the bottom
+	}
+
+	EXPECT_FALSE(takeover);
+
+	for (; t < 1.2f; t += DT) {
+		takeover |= sticks.update(t, true, 0.f, 0.f, 0.f, -0.4f);
+	}
+
+	EXPECT_TRUE(takeover);
+
+	// invalid sticks: nothing
+	sticks.reset();
+	takeover = false;
+
+	for (t = 0.f; t < 1.f; t += DT) {
+		takeover |= sticks.update(t, false, 1.f, 1.f, 1.f, 1.f);
+	}
+
+	EXPECT_FALSE(takeover);
+}
