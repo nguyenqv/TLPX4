@@ -37,9 +37,13 @@
 #include "vl53l1x.hpp"
 #include <px4_platform_common/module.h>
 
-#define VL53L1X_DELAY                          50000   // delay to reduce CPU usage (us)
-#define VL53L1X_SAMPLE_RATE                    200  // ms, default
-#define VL53L1X_INTER_MEAS_MS				           250 // ms
+#define VL53L1X_DELAY                          50000   // longest delay between polls, to reduce CPU usage (us)
+#define VL53L1X_DELAY_MIN                      5000    // shortest delay between polls (us)
+#define VL53L1X_SAMPLE_RATE                    200  // ms, default timing budget
+#define VL53L1X_INTER_MEAS_MS				           250 // ms, with the default timing budget
+#define VL53L1X_INTER_MEAS_MARGIN_MS           4    // ms, a ranging needs its timing budget and this
+#define VL53L1X_MIN_DISTANCE                   0.04f // m, the sensor's minimum ranging distance
+#define VL53L1X_ROI_CENTER                     199 // ROI at the optical center, the whole array
 #define VL53L1X_SHORT_RANGE			            1  // sub-2 meter distance mode
 #define VL53L1X_LONG_RANGE			            2  // sub-4 meter distance mode
 #define VL53L1X_RANGE_STATUS_OK                 0 // range status ok
@@ -159,11 +163,18 @@ VL53L1X::VL53L1X(const I2CSPIDriverConfig &config) :
 	_px4_rangefinder(get_device_id(), config.rotation)
 {
 	// Set distance mode (1 for ~2m ranging, 2 for ~4m ranging
-	_distance_mode = VL53L1X_LONG_RANGE;
+	_distance_mode = (config.custom2 == VL53L1X_SHORT_RANGE) ? VL53L1X_SHORT_RANGE : VL53L1X_LONG_RANGE;
+
+	// Timing budget of a ranging, and how often to ask for one
+	_timing_budget_ms = (config.custom1 > 0) ? config.custom1 : VL53L1X_SAMPLE_RATE;
+	_inter_measurement_ms = (_timing_budget_ms >= VL53L1X_SAMPLE_RATE) ? VL53L1X_INTER_MEAS_MS :
+				_timing_budget_ms + VL53L1X_INTER_MEAS_MARGIN_MS;
+	_poll_delay_us = math::constrain(_inter_measurement_ms * 1000 / 4, VL53L1X_DELAY_MIN, VL53L1X_DELAY);
 
 	_sensor_orientation = config.rotation;
-	// VL53L1X typical range 0-4 meters with 27 degree field of view
-	_px4_rangefinder.set_min_distance(0.f);
+	// VL53L1X typical range 0.04-4 meters with 27 degree field of view. Closer than its minimum it still
+	// answers, off by centimetres: the minimum lets consumers discard those readings.
+	_px4_rangefinder.set_min_distance(VL53L1X_MIN_DISTANCE);
 
 	if (_distance_mode == VL53L1X_SHORT_RANGE) {
 		_px4_rangefinder.set_max_distance(2.f);
@@ -174,8 +185,9 @@ VL53L1X::VL53L1X(const I2CSPIDriverConfig &config) :
 
 	_px4_rangefinder.set_fov(math::radians(27.f));
 
-	// Zone limits
-	_zone_limit = sizeof(roi_center) / sizeof(uint8_t);
+	// Zone limits: facing down the two zones side by side take turns, any other way the whole array ranges
+	_zone_limit = (_sensor_orientation == distance_sensor_s::ROTATION_DOWNWARD_FACING) ?
+		      sizeof(roi_center) / sizeof(uint8_t) : 1;
 
 	// Zone index
 	_zone_index = 0;
@@ -199,6 +211,7 @@ int VL53L1X::collect()
 	uint8_t raw_status = VL53L1X_RANGE_STATUS_OK;
 	uint16_t distance_mm = 0;
 	static constexpr float DOWNWARD_FACING_THETA = -1.57f;
+	static constexpr float UPWARD_FACING_THETA = 1.57f;
 	static constexpr float RIGHT_PSI = 0.117809725;
 	static constexpr float LEFT_PSI = -0.117809725;
 	perf_begin(_sample_perf);
@@ -229,11 +242,13 @@ int VL53L1X::collect()
 
 	ret |= VL53L1X_ClearInterrupt();
 
-	// zone modulus increment
-	_zone_index = (_zone_index + 1) % _zone_limit;
+	if (_zone_limit > 1) {
+		// zone modulus increment
+		_zone_index = (_zone_index + 1) % _zone_limit;
 
-	// Set the ROI center based on zone incrementation
-	ret |= VL53L1X_SetROICenter(roi_center[_zone_index]);
+		// Set the ROI center based on zone incrementation
+		ret |= VL53L1X_SetROICenter(roi_center[_zone_index]);
+	}
 
 	if (ret != PX4_OK) {
 		perf_count(_comms_errors);
@@ -249,22 +264,27 @@ int VL53L1X::collect()
 
 	if (_sensor_orientation == distance_sensor_s::ROTATION_DOWNWARD_FACING) {
 		theta = DOWNWARD_FACING_THETA;
+
+	} else if (_sensor_orientation == distance_sensor_s::ROTATION_UPWARD_FACING) {
+		theta = UPWARD_FACING_THETA;
 	}
 
 	float phi = 0.f;
 
-	switch (roi_center[_zone_index]) {
+	if (_zone_limit > 1) {
+		switch (roi_center[_zone_index]) {
 
-	case VL53L1X_ROI_MID_RIGHT:
-		psi = RIGHT_PSI; // Approximately 7 degrees;
-		break;
+		case VL53L1X_ROI_MID_RIGHT:
+			psi = RIGHT_PSI; // Approximately 7 degrees;
+			break;
 
-	case VL53L1X_ROI_MID_LEFT:
-		psi = LEFT_PSI;
-		break;
+		case VL53L1X_ROI_MID_LEFT:
+			psi = LEFT_PSI;
+			break;
 
-	default:
-		break;
+		default:
+			break;
+		}
 	}
 
 	Quaternionf quat_e = Eulerf(phi, theta, psi);
@@ -279,17 +299,47 @@ int VL53L1X::collect()
 void VL53L1X::print_status()
 {
 	I2CSPIDriverBase::print_status();
+	PX4_INFO("%s range, timing budget %u ms, a ranging every %u ms, %u zone(s)",
+		 (_distance_mode == VL53L1X_SHORT_RANGE) ? "short" : "long", _timing_budget_ms, _inter_measurement_ms,
+		 _zone_limit);
 	perf_print_counter(_comms_errors);
 	perf_print_counter(_sample_perf);
 }
 
+int VL53L1X::probeAddress()
+{
+	uint8_t data = 0;
+	const int8_t ret = VL53L1_RdByte(VL53L1_I2C_SLAVE__DEVICE_ADDRESS, &data);
+
+	return ((ret == PX4_OK) && (data == get_device_address())) ? PX4_OK : -EIO;
+}
+
 int VL53L1X::probe()
 {
-	uint8_t ret, data;
-	ret = VL53L1_RdByte(1, &data);
+	const uint8_t address = get_device_address();
 
-	if ((ret != PX4_OK) | (data != _device_id.devid_s.address)) {
-		return -EIO;
+	if (probeAddress() != PX4_OK) {
+		if (address == VL53L1X_BASEADDR) {
+			return -EIO;
+		}
+
+		// A sensor powers up at the base address and forgets any other. Move the one that answers there to the
+		// address asked for. Every other VL53L1X on the bus has to be held in shutdown (XSHUT low) meanwhile:
+		// one that listens moves with it.
+		set_device_address(VL53L1X_BASEADDR);
+		int ret = probeAddress();
+
+		if (ret == PX4_OK) {
+			ret = VL53L1_WrByte(VL53L1_I2C_SLAVE__DEVICE_ADDRESS, address);
+		}
+
+		set_device_address(address);
+
+		if ((ret != PX4_OK) || (probeAddress() != PX4_OK)) {
+			return -EIO;
+		}
+
+		PX4_INFO("moved from address 0x%02x to 0x%02x", VL53L1X_BASEADDR, address);
 	}
 
 	_retries = 1;
@@ -308,7 +358,7 @@ void VL53L1X::RunImpl()
 	}
 
 	// Reduce CPU usage
-	ScheduleDelayed(VL53L1X_DELAY);
+	ScheduleDelayed(_poll_delay_us);
 
 }
 
@@ -322,15 +372,15 @@ int VL53L1X::init()
 		return PX4_ERROR;
 	}
 
-	// Spad width (x) & height (y)
-	uint8_t x = 8;
+	// Spad width (x) & height (y): half the array for each of two zones, else all of it
+	uint8_t x = (_zone_limit > 1) ? 8 : 16;
 	uint8_t y = 16;
 
 	ret |= VL53L1X_SensorInit();
-	ret |= VL53L1X_ConfigBig(_distance_mode, VL53L1X_SAMPLE_RATE);
+	ret |= VL53L1X_ConfigBig(_distance_mode, _timing_budget_ms);
 	ret |= VL53L1X_SetROI(x, y);
-	ret |= VL53L1X_SetROICenter(roi_center[_zone_index]);
-	ret |= VL53L1X_SetInterMeasurementInMs(VL53L1X_INTER_MEAS_MS);
+	ret |= VL53L1X_SetROICenter((_zone_limit > 1) ? roi_center[_zone_index] : VL53L1X_ROI_CENTER);
+	ret |= VL53L1X_SetInterMeasurementInMs(_inter_measurement_ms);
 	ret |= VL53L1X_StartRanging();
 
 	if (ret != PX4_OK) {
@@ -351,6 +401,8 @@ void VL53L1X::print_usage()
 	PRINT_MODULE_USAGE_PARAMS_I2C_SPI_DRIVER(true, false);
 	PRINT_MODULE_USAGE_PARAMS_I2C_ADDRESS(0x29);
 	PRINT_MODULE_USAGE_PARAM_INT('R', 25, 1, 25, "Sensor rotation - downward facing by default", true);
+	PRINT_MODULE_USAGE_PARAM_INT('t', 200, 20, 200, "Timing budget of a ranging (20, 33, 50, 100 or 200 ms)", true);
+	PRINT_MODULE_USAGE_PARAM_INT('d', 2, 1, 2, "Distance mode (1: short, 2: long)", true);
 	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
 }
 
@@ -761,10 +813,31 @@ extern "C" __EXPORT int vl53l1x_main(int argc, char *argv[])
 	cli.rotation = (Rotation)distance_sensor_s::ROTATION_DOWNWARD_FACING;
 	cli.i2c_address = VL53L1X_BASEADDR;
 
-	while ((ch = cli.getOpt(argc, argv, "R:")) != EOF) {
+	while ((ch = cli.getOpt(argc, argv, "R:t:d:")) != EOF) {
 		switch (ch) {
 		case 'R':
 			cli.rotation = (Rotation)atoi(cli.optArg());
+			break;
+
+		case 't':
+			cli.custom1 = atoi(cli.optArg());
+
+			if ((cli.custom1 != 20) && (cli.custom1 != 33) && (cli.custom1 != 50) && (cli.custom1 != 100)
+			    && (cli.custom1 != 200)) {
+				PX4_ERR("timing budget must be 20, 33, 50, 100 or 200 ms");
+				return -1;
+			}
+
+			break;
+
+		case 'd':
+			cli.custom2 = atoi(cli.optArg());
+
+			if ((cli.custom2 != VL53L1X_SHORT_RANGE) && (cli.custom2 != VL53L1X_LONG_RANGE)) {
+				PX4_ERR("distance mode must be 1 (short) or 2 (long)");
+				return -1;
+			}
+
 			break;
 		}
 	}

@@ -5,6 +5,11 @@ parameters:
     SENS_EN_VL53L1X:
       description:
         short: VL53L1X Distance Sensor
-      type: boolean
+        long: "Two sensors share one I2C bus only on boards that drive the upward sensor's XSHUT: the downward one is moved to address 0x30 while the upward one is held in shutdown."
+      type: enum
+      values:
+        0: Disabled
+        1: Downward facing
+        2: Downward and upward facing (boards with an XSHUT output)
       default: 0
       reboot_required: true

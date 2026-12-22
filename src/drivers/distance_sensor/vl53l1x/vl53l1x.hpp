@@ -49,6 +49,7 @@
 #include <drivers/drv_hrt.h>
 #include <lib/perf/perf_counter.h>
 #include <lib/drivers/rangefinder/PX4Rangefinder.hpp>
+#include <lib/mathlib/mathlib.h>
 #include <lib/mathlib/math/filter/MedianFilter.hpp>
 #include <matrix/math.hpp>
 /* ST */
@@ -139,8 +140,18 @@ public:
 	// Zone limit member variable
 	uint8_t _zone_limit{0};
 
+	// Timing budget of a ranging, the period between rangings, the delay between polls for data
+	uint16_t _timing_budget_ms{0};
+	uint16_t _inter_measurement_ms{0};
+	uint32_t _poll_delay_us{0};
+
 private:
 	int probe() override;
+
+	/**
+	 * Whether a sensor answers at the device address with that address in its address register.
+	 */
+	int probeAddress();
 
 	/**
 	 * Collects the most recent sensor measurement data from the i2c bus.
