@@ -186,6 +186,7 @@ private:
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
 	uORB::Subscription _vehicle_local_position_sub{ORB_ID(vehicle_local_position)};
 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
+	uORB::Subscription _offboard_control_mode_sub{ORB_ID(offboard_control_mode)};
 	uORB::Subscription _vehicle_thrust_setpoint_sub{ORB_ID(vehicle_thrust_setpoint)};
 
 	vehicle_attitude_s _vehicle_attitude{};
@@ -208,6 +209,7 @@ private:
 	// upward distance sensor
 	float _gap{NAN};                  ///< [m] vertical gap from the latest valid reading, NaN when invalid
 	uint8_t _sensor_quality{0};
+	float _sensor_min_distance{0.f};  ///< [m] the upward sensor's minimum range
 	hrt_abstime _sensor_timestamp{0}; ///< time of the latest fresh upward message, valid or not
 	bool _sensor_new{false};          ///< a new upward message this cycle
 	float _z_ceiling{NAN};            ///< local z (NED) of the ceiling from the latest valid gap
@@ -238,6 +240,7 @@ private:
 	float _handover_time{NAN};        ///< [s] phase time of the Position mode request
 	bool _exit_pending{false};        ///< stopped: off the ceiling and handed over first
 	hrt_abstime _exit_deadline{0};
+	hrt_abstime _offboard_mode_published{0}; ///< the last offboard_control_mode of this module
 	hrt_abstime _handover_next{0};    ///< stopped: when to ask for the next mode
 	hrt_abstime _handover_deadline{0}; ///< stopped in the air: until when to ask
 	int _handover_attempt{0};         ///< modes asked for so far when leaving offboard
@@ -266,6 +269,8 @@ private:
 
 	// thrusts and rotor speeds
 	float _hover_thrust_ref{NAN};     ///< hover thrust the perch's thrusts are fractions of
+	const char *_hover_thrust_source{"the estimator's"}; ///< where it comes from, for the console
+	int _catch_held_count{0};         ///< times the catch found the vehicle still on the ceiling
 	float _takeoff_thrust_sum{0.f};   ///< collective thrusts settled in the take-off hover
 	int _takeoff_thrust_count{0};
 	float _climb_thrust_sum{0.f};     ///< collective thrusts in the steady climb

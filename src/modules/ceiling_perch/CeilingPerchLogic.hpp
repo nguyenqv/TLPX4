@@ -342,6 +342,20 @@ public:
 	}
 
 	/**
+	 * A sensor that cannot read the last of the approach (its minimum range above its height under the top) loses
+	 * the ceiling that far out: near_gap follows.
+	 *
+	 * @param blind_gap [m] gap under which the sensor reads nothing; 0 when it reads to contact
+	 */
+	void setBlindGap(float blind_gap)
+	{
+		_config.near_gap = ((blind_gap > 0.f) ? blind_gap : 0.f) + NEAR_MARGIN;
+	}
+
+	/** [m] travel between two readings as the suction pulls the vehicle on, and the reading's noise */
+	static constexpr float NEAR_MARGIN = 0.03f;
+
+	/**
 	 * @param time [s] monotonic time
 	 * @param gap_valid whether the sensor reading is valid
 	 * @param gap [m] vertical gap (ignored when not valid)
@@ -708,6 +722,8 @@ public:
 	static constexpr float TOPUP_DOWN_TIME = 0.f;     ///< [s] it must last
 	static constexpr float RESEAL_GAP = 0.002f;       ///< [m] gap read as sealed again
 	static constexpr float RESEAL_TIME = 0.3f;        ///< [s] sealed before the top-up ends
+	static constexpr float RESEAL_SPEED_DROP = 0.025f; ///< rotors this close to their speed at contact: sealed
+	static constexpr float RESEAL_BLIND_TIME = 2.f;   ///< [s] a top-up with neither a gap nor a rotor speed to go by
 	static constexpr float DETACH_GAP = 0.01f;        ///< [m] gap that means the top has left the ceiling
 	// While a top-up pulls the vehicle back the gap (read late, at the sensor's rate) can pass DETACH_GAP on a slip
 	// it recovers; beyond this the ceiling's pull is spent
@@ -735,6 +751,7 @@ public:
 		_speed_target = (std::isfinite(config.speed_target) && (config.speed_target > 0.f)) ? config.speed_target : NAN;
 		_ramp_start = 0.f;
 		_ramp_speed = std::isfinite(speed_contact) ? speed_contact : 1.f;
+		_speed_contact = speed_contact;
 		_thrust_contact = std::isfinite(thrust_contact) ? thrust_contact : config.hold;
 		// the speed loop runs from contact: start it at the thrust at contact
 		_integrator = clamp(_thrust_contact - config.hold, -INTEGRATOR_LIMIT, INTEGRATOR_LIMIT);
@@ -893,6 +910,7 @@ public:
 			_topup_active = true;
 			_topups++;
 			_reseal_since = NAN;
+			_topup_since = t;
 			_target_before_topup = _speed_target;
 			_thrust_before_topup = _last_thrust;
 
@@ -929,7 +947,23 @@ public:
 		bool resealed = false;
 
 		if (_topup_active) {
-			if (in.gap_valid && std::isfinite(in.gap) && (in.gap < RESEAL_GAP)) {
+			bool sealed;
+
+			if (in.gap_valid && std::isfinite(in.gap)) {
+				sealed = in.gap < RESEAL_GAP;
+
+			} else if (speed_valid && std::isfinite(_speed_contact)) {
+				// no reading (a sensor with a minimum range above its height under the top): sealed, the rotors turn
+				// on the top-up's thrust as fast as they did at contact; open, they are loaded and slower
+				const float drop = (_config.seal_drop > 0.f) ? _config.seal_drop : RESEAL_SPEED_DROP;
+				sealed = in.speed > _speed_contact - drop;
+
+			} else {
+				// neither: up there still after the longest a top-up takes to pull the top back on
+				sealed = t - _topup_since > RESEAL_BLIND_TIME;
+			}
+
+			if (sealed) {
 				if (!std::isfinite(_reseal_since)) {
 					_reseal_since = t;
 				}
@@ -1026,6 +1060,8 @@ private:
 	bool _topup_active{false};
 	uint16_t _topups{0};
 	float _reseal_since{NAN};
+	float _topup_since{NAN};
+	float _speed_contact{NAN}; ///< rotor speed at contact, sealed on the thrust a top-up returns to
 	float _target_before_topup{NAN};
 	float _thrust_before_topup{NAN};
 	bool _leak_active{false};
@@ -1233,8 +1269,11 @@ public:
 			_samples++;
 		}
 
+		// done at the longest, once the fall has stopped, and at once when the vehicle is on its way back up: this
+		// close under a ceiling a brake that overshoots (a hover thrust taken too high) seals it on again
 		if ((time >= _config.max_time)
-		    || ((time >= _config.min_time) && speed_known && (std::fabs(gained) < _config.stop_speed))) {
+		    || ((time >= _config.min_time) && speed_known && (std::fabs(gained) < _config.stop_speed))
+		    || (speed_known && (gained < -_config.stop_speed))) {
 			_done = true;
 		}
 

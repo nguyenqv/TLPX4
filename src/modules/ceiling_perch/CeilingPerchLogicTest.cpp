@@ -98,6 +98,67 @@ TEST(CeilingPerchLogic, ContactWhenSensorGoesQuietAndClimbStops)
 	EXPECT_LT(detector.lastValidGap(), 0.03f);
 }
 
+namespace
+{
+// The approach with a sensor that reads nothing closer than blind_gap, a reading every period, the suction pulling
+// the vehicle on at 0.2 m/s over the last centimetres: the time from the stop to the contact call, NaN without one.
+float contactAfterBlindApproach(ContactDetector &detector, float blind_gap, float period)
+{
+	float gap = 0.3f;
+	float gap_read = NAN;
+	float t_read = -1.f;
+	float t_touch = NAN;
+
+	for (float t = 0.f; t < 10.f; t += DT) {
+		const bool touching = gap <= 0.f;
+		const float speed = touching ? 0.f : ((gap < 0.05f) ? 0.2f : CREEP);
+
+		if (touching && !std::isfinite(t_touch)) {
+			t_touch = t;
+		}
+
+		if (t - t_read >= period) {
+			t_read = t;
+			gap_read = (gap > blind_gap) ? gap : NAN;
+		}
+
+		if (detector.update(t, std::isfinite(gap_read), gap_read, speed)) {
+			return t - t_touch;
+		}
+
+		gap = std::fmax(gap - speed * DT, 0.f);
+	}
+
+	return NAN;
+}
+} // namespace
+
+TEST(CeilingPerchLogic, ContactWithASensorBlindTheLastOfTheWay)
+{
+	// a VL53L1X 15 mm under the top: nothing closer than 40 mm, a 25 mm gap, a reading every 37 ms. The vehicle
+	// crosses 7 mm between two readings, so the last one is anywhere from 25 to 32 mm out.
+	ContactDetector detector;
+	detector.setBlindGap(0.025f);
+	const float after = contactAfterBlindApproach(detector, 0.025f, 0.037f);
+	ASSERT_TRUE(std::isfinite(after));
+	EXPECT_GE(after, 0.2f);
+	EXPECT_LT(after, 0.35f);
+	EXPECT_GT(detector.lastValidGap(), 0.025f);
+}
+
+TEST(CeilingPerchLogic, NoContactWhenTheBlindGapIsNotKnown)
+{
+	// regression: the same approach read as a sensor that sees to contact. The last reading, over 30 mm out, is
+	// not near, the contact is never called, and the creep ran into its timeout pressed on the ceiling (flown).
+	ContactDetector detector;
+	EXPECT_FALSE(std::isfinite(contactAfterBlindApproach(detector, 0.032f, 0.037f)));
+
+	// told of it, the contact is called
+	ContactDetector told;
+	told.setBlindGap(0.032f);
+	EXPECT_TRUE(std::isfinite(contactAfterBlindApproach(told, 0.032f, 0.037f)));
+}
+
 TEST(CeilingPerchLogic, NoContactWhileStillClimbing)
 {
 	// the sensor drops out near the ceiling but the vehicle keeps climbing: no contact
@@ -483,6 +544,8 @@ struct HoldRun {
 		hold.start(config, CONTACT_THRUST, plant.rotor_speed);
 	}
 
+	float blind_gap{0.f}; // [m] the upward sensor reads nothing closer (a VL53L1X: 0.025 with 15 mm under the top)
+
 	void run(float until, float push = 0.f, bool telemetry = true)
 	{
 		while (t < until) {
@@ -490,8 +553,8 @@ struct HoldRun {
 			in.time = t;
 			in.speed = telemetry ? plant.rotor_speed : NAN;
 			in.thrust = plant.thrust;
-			in.gap_valid = true;
-			in.gap = plant.gap;
+			in.gap_valid = (blind_gap <= 0.f) || (plant.gap > blind_gap);
+			in.gap = in.gap_valid ? plant.gap : NAN;
 			in.down_speed_valid = true;
 			in.down_speed = plant.down_speed;
 			thrust = hold.update(in);
@@ -525,6 +588,44 @@ TEST(CeilingPerchLogic, HoldSettlesOnTheSpeedTarget)
 	EXPECT_EQ(run.detached, 0);
 	EXPECT_LT(run.plant.gap, 0.0005f);
 	EXPECT_NEAR(run.hold.unload(), 1.2f, 0.05f);
+}
+
+TEST(CeilingPerchLogic, HoldEndsATopUpWithoutAGapReading)
+{
+	// regression: a sensor blind closer than 25 mm never showed the gap closed, and the top-up's thrust (over
+	// hover) stayed on for the rest of the perch (flown). The rotors' speed shows the seal back.
+	HoldRun run;
+	run.blind_gap = 0.025f;
+	run.start(speedHold());
+	run.run(8.f);
+	run.run(8.f + BUMP_TIME, BUMP);
+	run.run(60.f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_LT(run.plant.gap, 0.0005f);
+	EXPECT_NEAR(run.plant.rotor_speed, 0.87f, 0.005f);
+}
+
+TEST(CeilingPerchLogic, HoldEndsATopUpWithNeitherGapNorSpeed)
+{
+	// no reading and no ESC telemetry: the top-up ends after 2 s, and the fixed thrust holds a step higher
+	HoldRun run;
+	run.blind_gap = 0.025f;
+	PerchHold::Config config{};
+	config.hold = 0.8f;
+	config.speed_target = NAN;
+	run.start(config);
+	run.run(8.f, 0.f, false);
+	run.run(8.f + BUMP_TIME, 2.f * BUMP, false); // the hold thrust leaves more margin: a harder bump
+	run.run(8.f + BUMP_TIME + 1.f, 0.f, false);
+	EXPECT_TRUE(run.hold.topupActive());
+	run.run(60.f, 0.f, false);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_LT(run.plant.gap, 0.0005f);
+	EXPECT_NEAR(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST, 0.01f);
 }
 
 TEST(CeilingPerchLogic, HoldTopsUpOnceAfterABump)
@@ -893,6 +994,21 @@ TEST(CeilingPerchLogic, BrakeArrestsTheFall)
 	EXPECT_LT(std::fabs(run.down_speed), 0.15f);
 	EXPECT_LE(run.max_thrust, 1.8f);
 	EXPECT_GT(run.max_thrust, 1.2f);
+}
+
+TEST(CeilingPerchLogic, BrakeEndsWhenTheVehicleComesBackUp)
+{
+	// regression: a hover thrust taken 1.2 times too high. The brake stopped the fall and went on at 1.2 times
+	// hover to its least time, which under a ceiling carried the vehicle back up and sealed it on (flown, many
+	// times over). It ends as the vehicle starts up.
+	BrakeRun run;
+	run.hover = 1.f / 1.2f;
+	run.down_speed = 0.3f;
+	run.brake.start(Brake::Config{}, 0.f);
+	run.run();
+	EXPECT_TRUE(run.brake.done());
+	EXPECT_LT(run.t, 0.3f);
+	EXPECT_GT(run.down_speed, -0.15f);
 }
 
 TEST(CeilingPerchLogic, BrakeMeasuresTheHoverThrust)
