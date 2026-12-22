@@ -1,0 +1,318 @@
+module_name: fly_ae3_bridge
+module_description: >-
+  Safety-limited AE3NAV v1 bridge. Receives AE3 body-frame velocity objectives,
+  validates and transforms them to NED trajectory setpoints, and returns PX4
+  estimator state. Native PX4 estimators, controllers, commander, drivers,
+  arming, failsafes, logging, and actuator paths remain unchanged.
+module_author: OpenAI reference redesign
+module_version: 2.1.0
+module_license: BSD-3-Clause
+
+parameters:
+  - group: AE3 Navigation Bridge
+    definitions:
+      AE3_ENABLE:
+        type: boolean
+        default: false
+        description:
+          short: Enable AE3 setpoint bridging
+          long: >-
+            When false, NAV_ENABLE is cleared and the bridge publishes no
+            Offboard heartbeat. The module never changes flight mode or arms.
+
+      AE3_ABORT:
+        type: boolean
+        default: false
+        description:
+          short: Request an AE3 navigation abort
+
+      AE3_UDP_EN:
+        type: boolean
+        default: false
+        description:
+          short: Use UDP transport in POSIX/SITL
+
+      AE3_UDP_PORT:
+        type: int32
+        min: 1024
+        max: 65535
+        default: 57820
+        description:
+          short: Local UDP port for SITL
+
+      AE3_TTYS:
+        type: int32
+        min: -1
+        max: 20
+        default: -1
+        description:
+          short: UART index for /dev/ttySx
+
+      AE3_BAUD:
+        type: int32
+        default: 921600
+        description:
+          short: UART baud rate
+          long: >-
+            Must match the AE3's config.UART_BAUD. 921600: at 230400 the
+            AE3 spent about 15 % of its time waiting for its own UART
+            writes to finish. 115200, 230400, 460800 and 921600 are
+            accepted; any other leaves the port closed.
+
+      AE3_CMD_TO:
+        type: float
+        unit: s
+        min: 0.08
+        max: 1.0
+        default: 0.20
+        decimal: 2
+        description:
+          short: Valid command timeout
+
+      AE3_ZERO_T:
+        type: float
+        unit: s
+        min: 0.0
+        max: 1.0
+        default: 0.15
+        decimal: 2
+        description:
+          short: Zero-command grace before native Offboard loss
+
+      AE3_VXY_MAX:
+        type: float
+        unit: m/s
+        min: 0.05
+        max: 2.0
+        default: 0.60
+        decimal: 2
+        description:
+          short: Bridge horizontal speed hard limit
+
+      AE3_VZ_MAX:
+        type: float
+        unit: m/s
+        min: 0.05
+        max: 1.0
+        default: 0.40
+        decimal: 2
+        description:
+          short: Bridge vertical speed hard limit
+
+      AE3_YR_MAX:
+        type: float
+        unit: rad/s
+        min: 0.02
+        max: 1.0
+        default: 0.30
+        decimal: 2
+        description:
+          short: Bridge yaw-rate hard limit
+
+      AE3_ACC_MAX:
+        type: float
+        unit: m/s^2
+        min: 0.1
+        max: 4.0
+        default: 0.80
+        decimal: 2
+        description:
+          short: Bridge velocity slew limit
+
+      AE3_YA_MAX:
+        type: float
+        unit: rad/s^2
+        min: 0.1
+        max: 4.0
+        default: 0.60
+        decimal: 2
+        description:
+          short: Bridge yaw-rate slew limit
+
+      AE3_F_STOP:
+        type: float
+        unit: m
+        min: 0.10
+        max: 2.0
+        default: 0.30
+        decimal: 2
+        description:
+          short: Redundant forward hard stop
+
+      AE3_F_SLOW:
+        type: float
+        unit: m
+        min: 0.20
+        max: 4.0
+        default: 0.75
+        decimal: 2
+        description:
+          short: Redundant forward slowdown range
+
+      AE3_R_STOP:
+        type: float
+        unit: m
+        min: 0.10
+        max: 2.0
+        default: 0.26
+        decimal: 2
+        description:
+          short: Redundant rear hard stop
+
+      AE3_R_SLOW:
+        type: float
+        unit: m
+        min: 0.20
+        max: 4.0
+        default: 0.70
+        decimal: 2
+        description:
+          short: Redundant rear slowdown range
+
+      AE3_LAT_STOP:
+        type: float
+        unit: m
+        min: 0.02
+        max: 1.0
+        default: 0.10
+        decimal: 2
+        description:
+          short: Redundant lateral clearance hard stop
+          long: >-
+            Placeholder value. Confirm against measured vehicle geometry and
+            docs/CALIBRATION.md before flight.
+
+      AE3_LAT_SLOW:
+        type: float
+        unit: m
+        min: 0.05
+        max: 2.0
+        default: 0.25
+        decimal: 2
+        description:
+          short: Redundant lateral clearance slowdown range
+
+      AE3_VERT_STOP:
+        type: float
+        unit: m
+        min: 0.02
+        max: 1.0
+        default: 0.08
+        decimal: 2
+        description:
+          short: Redundant vertical clearance hard stop
+          long: >-
+            Placeholder value. Confirm against measured vehicle geometry and
+            docs/CALIBRATION.md before flight.
+
+      AE3_VERT_SLOW:
+        type: float
+        unit: m
+        min: 0.05
+        max: 2.0
+        default: 0.20
+        decimal: 2
+        description:
+          short: Redundant vertical clearance slowdown range
+
+      AE3_SEQ_MAX_GAP:
+        type: int32
+        min: 16
+        max: 32767
+        default: 2000
+        description:
+          short: Maximum accepted forward command-sequence gap
+          long: >-
+            Bounds how far a CONTROL_COMMAND sequence number may jump ahead
+            of the last accepted one and still be treated as fresh forward
+            progress (AE3 shares one sequence space across command,
+            diagnostic, and health frames, so gaps greater than one are
+            normal). Must comfortably exceed a worst-case combined-message
+            gap but stay far below half the 16-bit sequence space, or a
+            replayed/reordered old frame can be accepted as valid.
+
+      AE3_TRAIL_EN:
+        type: boolean
+        default: false
+        description:
+          short: Allow AE3 wall-following (trail) translation requests
+          long: |
+            When true AND the AE3 sets the trail-active flag in a command, the
+            bridge accepts translation without window geometry while the AE3 is
+            in SEARCH, the way it already does for corridor egress. A trail has
+            no window geometry by construction -- it slides along a wall
+            looking for the opening rather than at it -- so without this every
+            trail command is rejected, the bridge stops publishing
+            offboard_control_mode, and PX4 drops Offboard a few seconds later.
+            Both switches are required by design: the AE3's ENABLE_WALL_FOLLOW
+            and this one. The flag is accepted only in SEARCH and grants
+            nothing else -- the egress lateral-clamp exemption is not shared,
+            and the forward, rear, lateral and vertical range gates all still
+            apply. Leave false unless the procedure explicitly calls for it.
+      AE3_RETRACE_EN:
+        type: boolean
+        default: false
+        description:
+          short: Allow an aborted commit to back out with no rear reading
+          long: |
+            When true AND the AE3 sets the retrace flag in a command, the bridge
+            accepts a reverse with no rear reading while the AE3 is in ABORT.
+            The AE3 sets it only while its back-out is still ahead of where the
+            commit began, so the reverse runs over the stretch the commit has
+            just flown (the AE3's ABORT_RETRACE). In a room the rear array often
+            reads nothing because the wall behind is beyond its range; without
+            this every such back-out is refused here and PX4 drops Offboard. A
+            rear reading, when there is one, is judged as always and a near one
+            still stops the reverse. Both switches are required by design.
+      AE3_POS_EN:
+        type: boolean
+        default: false
+        description:
+          short: Allow AE3 position-setpoint COMMIT requests
+          long: |
+            When true AND the AE3 sets the position-target flag in a command,
+            the bridge fills trajectory_setpoint.position from the command's
+            NED target (velocity kept as feed-forward) and declares position
+            control in offboard_control_mode. This widens the bridge from a
+            velocity source to a position commander for the latched crossing
+            segment, letting PX4's own position loop hold the line through the
+            opening. Both switches are required by design; leave false unless
+            the crossing procedure explicitly calls for it. A target farther
+            than AE3_POS_MAX_D from the current position is ignored and the
+            command degrades to velocity-only.
+      AE3_POS_MAX_D:
+        type: float
+        default: 3.0
+        min: 0.5
+        max: 10.0
+        unit: m
+        description:
+          short: Maximum accepted distance to an AE3 position target
+          long: |
+            Envelope check on position-setpoint COMMIT requests. A requested
+            target farther than this from the current local-position estimate
+            is counted in pos_rejects and not flown.
+      AE3_ECHO_MAX:
+        type: float
+        unit: ms
+        min: 0.0
+        max: 5000.0
+        default: 500.0
+        decimal: 0
+        description:
+          short: Maximum age of the AE3 command's FC-state echo
+          long: |
+            Each control command echoes back the bridge's own timestamp from
+            the last FC_STATE frame the AE3 actually consumed. A command
+            whose echo is older than this (or zero) is counted in echo_stale
+            and not accepted, so a wedged AE3 whose transmit path keeps
+            streaming while its receive/consume path is dead cannot keep the
+            bridge flying on frozen-state commands. 0 disables the check.
+
+      AE3_DEBUG:
+        type: int32
+        min: 0
+        max: 3
+        default: 1
+        description:
+          short: Bridge diagnostic verbosity

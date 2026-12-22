@@ -1,0 +1,6 @@
+menuconfig MODULES_FLY_AE3_BRIDGE
+	bool "fly_ae3_bridge"
+	default n
+	help
+	  Thin AE3NAV v1 transport, validator, frame transform, and velocity
+	  setpoint bridge. It does not arm, select a mode, or publish actuators.
