@@ -703,6 +703,7 @@ public:
 		EVENT_UNLOAD = 1 << 6,      ///< the unloading was measured
 		EVENT_DETACHED = 1 << 7,    ///< came off the ceiling
 		EVENT_SPEED_LOST = 1 << 8,  ///< ESC telemetry lost: holding the last thrust
+		EVENT_PROBE_REFUSED = 1 << 9, ///< no probe: the rotors' speed does not show the seal
 	};
 
 	// Speed loop. Thrust goes with the square of rotor speed, so in hover fractions it rises twice as fast as the
@@ -735,6 +736,7 @@ public:
 	static constexpr float UNLOAD_START = RAMP_TIME + 0.5f;  ///< [s] after contact
 	static constexpr float UNLOAD_END = UNLOAD_START + 1.f;  ///< [s]
 	static constexpr float UNLOAD_MIN_THRUST = 0.1f;  ///< [hover fractions]
+	static constexpr float PROBE_UNLOAD_MIN = 1.05f;  ///< unloading under which the probe does not run
 	// While the seal monitor runs, a gap above topup_gap that the rotors do not feel is taken as sensor noise unless
 	// it lasts this long (an open seal slows them at once)
 	static constexpr float GAP_CONFIRM_TIME = 0.1f;   ///< [s]
@@ -883,6 +885,13 @@ public:
 		} else if ((t >= UNLOAD_END) && !std::isfinite(_unload) && (_unload_count > 0)) {
 			_unload = clamp(_unload_sum / static_cast<float>(_unload_count), 0.8f, 2.f);
 			_events |= EVENT_UNLOAD;
+		}
+
+		// The probe lowers the hold until the rotors' speed shows a leak. Where they turn no faster sealed than in
+		// free air (or it was not measured) there is nothing to show it, and the first sign would be the fall.
+		if ((t >= UNLOAD_END) && (_speed_probe.state() == SpeedProbe::State::Settling) && !(_unload >= PROBE_UNLOAD_MIN)) {
+			_speed_probe.start(t, false, _config.probe_margin, _config.probe_min);
+			_events |= EVENT_PROBE_REFUSED;
 		}
 
 		// the gap beginning to open, the vehicle moving down, or the seal leaking: top up to the thrust at contact

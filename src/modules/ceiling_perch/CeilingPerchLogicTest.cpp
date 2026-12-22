@@ -700,6 +700,43 @@ TEST(CeilingPerchLogic, HoldOpenLoopWithoutTelemetry)
 	EXPECT_EQ(run.speed_lost_events, 0);
 }
 
+TEST(CeilingPerchLogic, HoldDoesNotProbeWithoutTheRotorsShowingTheSeal)
+{
+	// rotors that turn no faster sealed than in free air (the real motors may: only a bench test tells) give the
+	// probe nothing to stop on. It does not run, and the hold stays where it was set.
+	HoldRun run;
+	run.plant.unload = 1.f;
+	PerchHold::Config config = speedHold();
+	config.probe = true;
+	run.start(config);
+	int refused = 0;
+
+	while (run.t < 40.f) {
+		run.run(run.t + DT);
+		refused += (run.hold.events() & PerchHold::EVENT_PROBE_REFUSED) ? 1 : 0;
+	}
+
+	EXPECT_EQ(refused, 1);
+	EXPECT_EQ(run.hold.probeState(), SpeedProbe::State::Off);
+	EXPECT_NEAR(run.hold.speedTarget(), 0.85f, 1e-5f);
+	EXPECT_NEAR(run.hold.unload(), 1.f, 0.03f);
+	EXPECT_EQ(run.hold.topups(), 0);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldProbesWhenTheRotorsShowTheSeal)
+{
+	// 1.2 times as fast sealed: the probe runs, finds the leak and holds a margin above it
+	HoldRun run;
+	PerchHold::Config config = speedHold();
+	config.probe = true;
+	run.start(config);
+	run.run(120.f);
+	EXPECT_EQ(run.hold.probeState(), SpeedProbe::State::Done);
+	EXPECT_LT(run.hold.speedTarget(), 0.85f);
+	EXPECT_EQ(run.detached, 0);
+}
+
 TEST(CeilingPerchLogic, HoldProbeWaitsDuringATopUp)
 {
 	// regression: the probe kept lowering the held speed while a top-up overrode the thrust
@@ -711,6 +748,7 @@ TEST(CeilingPerchLogic, HoldProbeWaitsDuringATopUp)
 	in.gap_valid = true;
 	in.gap = 0.f;
 	in.speed = 0.85f;
+	in.thrust = 0.5f; // sealed: 1.2 times as fast as free air would take on this thrust
 
 	for (in.time = 0.f; in.time < 6.f; in.time += DT) {
 		hold.update(in);
@@ -745,6 +783,7 @@ TEST(CeilingPerchLogic, HoldProbePausedWhileTopUpThenResumes)
 	in.gap_valid = true;
 	in.gap = 0.f;
 	in.speed = 0.85f;
+	in.thrust = 0.5f; // sealed: 1.2 times as fast as free air would take on this thrust
 
 	for (in.time = 0.f; in.time < 2.5f; in.time += DT) { // still settling
 		hold.update(in);

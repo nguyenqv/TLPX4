@@ -1013,6 +1013,11 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 		PX4_INFO("rotors %.2f times as fast on the ceiling as on the same thrust in free air", (double)_perch_hold.unload());
 	}
 
+	if (events & PerchHold::EVENT_PROBE_REFUSED) {
+		PX4_WARN("not probing: the rotors' speed does not show the seal (%.2f times as fast sealed, %.2f needed)",
+			 (double)_perch_hold.unload(), (double)PerchHold::PROBE_UNLOAD_MIN);
+	}
+
 	if (events & PerchHold::EVENT_SPEED_LOST) {
 		PX4_WARN("ESC speed telemetry lost: holding the last thrust");
 	}

@@ -178,9 +178,9 @@ parameters:
     PERCH_SPD_PROBE:
       description:
         short: Probe for the lowest holding rotor speed
-        long: Once settled on the ceiling (3 s), lower the held rotor speed by 0.005 of the climb's speed per second, then hold PERCH_SPD_MARGIN above the speed of the first leak or top-up, or PERCH_SPD_MIN if reached first. Once per perch. Only used when PERCH_SPD_HOLD is enabled; needs ESC speed telemetry.
+        long: Once settled on the ceiling (3 s), lower the held rotor speed by 0.005 of the climb's speed per second, then hold PERCH_SPD_MARGIN above the speed of the first leak or top-up, or PERCH_SPD_MIN if reached first. Once per perch. Runs only when the rotors turn at least 1.05 times as fast sealed as in free air on the same thrust, which is what shows a leak; enable once that is seen on the vehicle. Only used when PERCH_SPD_HOLD is enabled; needs ESC speed telemetry.
       type: boolean
-      default: 1
+      default: 0
     PERCH_SPD_MARGIN:
       description:
         short: Margin above the lowest holding rotor speed
