@@ -11,3 +11,15 @@
 
 # DShot telemetry is always on UART7
 # dshot telemetry -d /dev/ttyS5
+
+# The AE3 navigation bridge on its UART (AE3_TTYS), where it is built in; it publishes nothing until AE3_ENABLE.
+if param compare -s AE3_UDP_EN 0
+then
+	fly_ae3_bridge start
+fi
+
+# Ceiling perching, where it is built in; idle until 'ceiling_perch perch'.
+if param greater -s PERCH_CREEP_VEL 0
+then
+	ceiling_perch start
+fi

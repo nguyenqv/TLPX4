@@ -1,0 +1,262 @@
+#!/bin/sh
+#
+# @name Nano AE3 quad (100 g, NxtPX4v2)
+#
+# @type Quadrotor x
+# @class Copter
+#
+# @maintainer fly_ae3_bridge
+#
+
+. ${R}etc/init.d/rc.mc_defaults
+
+# The line above has to come before any description: PX4's airframe
+# parser appends every comment line that follows a tag to that tag, blank
+# lines included, until the first line that is not a comment.
+#
+# WHAT THIS IS
+#
+# The Nano-quadcopter-v1 on a MicoAir NxtPX4v2 (hkust_nxt-dual_nano): a
+# 20 A 4-in-1 ESC, four GR1103 motors with 2" props on a 2S pack, the AE3
+# on TELEM2, a ThoneFlow-3901U and two VL53L1X (down and up) on the GPS1
+# connector, an ESP8266 WiFi bridge on TELEM1, an ELRS receiver. No GNSS,
+# no magnetometer.
+#
+# Ported from fly_ae3_bridge/px4/airframes/4024_nano_ae3, the vehicle's
+# configuration on a Kakute H7 Mini with PX4 v1.16 (its own parameter
+# export, checked against the pre-flight procedure). What differs here is
+# the board: the ports, the second VL53L1X, the SD card, and the
+# parameters this PX4 names differently (EKF2_OF_CTRL is EKF2_OF0_CTRL,
+# EKF2_OF_POS_* are SENS_FLOW0_POS_*). Select it on a blank flight
+# controller and the vehicle is set up except for its calibration.
+#
+# ID NOTE: 4024 has no other airframe in init.d/ (in init.d-posix/ it is a
+# simulated vehicle).
+#
+# NOT FLOWN ON THIS BOARD OR THIS PX4. The NxtPX4v2 carries two BMI088
+# where the Kakute has one IMU of another make: the gyro cut-offs and
+# gains below were set on the Kakute.
+#
+# TUNING STATUS -- NOT FLOWN.
+#
+# The rate and attitude gains, rate limits, gyro filters and thrust curve
+# below are the Generic 250 Racer's (4050), which is what the vehicle
+# carried when its parameters were exported; that export records no flight
+# time (LND_FLIGHT_T 0). They are kept because nothing measured on the
+# vehicle says to change them, and PX4's own small quads fly close to them
+# (4041 beta75x: rate P 0.075; 4901 crazyflie21: 0.07). The simulated
+# vehicle flies rate P 0.034 and 0.032, I 0.076 and 0.071, D 0.00057 and
+# 0.00053, yaw P 0.07, scaled from a larger simulated quad's by the CAD's
+# inertia and an assumed 0.64 N per motor.
+#
+# ON THE SIMULATED VEHICLE the racer's set was then flown and stepped
+# (fly_ae3_bridge docs/NANO_QUAD.md, "The real airframe's gains, in the
+# simulator"): stable, rate steps in 23 and 35 ms with 5 to 7 % of
+# overshoot, quiet in hover up to twice the loop gain and oscillating at
+# 2.25 times, and still stable with motors four times slower than
+# modelled (about 30 % of overshoot there). That is the model, which has
+# no gyro noise. If the real one oscillates, lower MC_ROLLRATE_K and
+# MC_PITCHRATE_K together (0.5 was clean in simulation).
+#
+# THE GYRO CUT-OFFS BELOW BELONG TO THE GAINS. With PX4's 40 and 30 Hz in
+# place of 90 and 50 the same gains oscillated at 1.5 times the loop gain
+# instead of 2.25: do not lower the cut-offs without lowering the gains.
+#
+# The AE3 stays off: AE3_ENABLE, AE3_POS_EN, AE3_TRAIL_EN and
+# AE3_RETRACE_EN are 0 by default and the pre-flight stages turn them on
+# one at a time.
+
+# ---- geometry: a square X, hubs at (+/-0.0389, +/-0.0389) m (CAD) ----
+# PX4 quad-X order: 0 front-right CCW, 1 rear-left CCW, 2 front-left CW,
+# 3 rear-right CW. The allocator normalises roll, pitch and yaw, so for a
+# square this mixes exactly as 4050's unit square does; the metres are here
+# so that the numbers are the vehicle's.
+#
+# KM is PX4's 0.05, not the 2" prop's 0.003. The allocator drops an axis
+# whose effectiveness entries are all under 0.05, and yaw's are CT x KM:
+# 6.5 x 0.003 = 0.019 takes yaw away altogether (flown in simulation,
+# fly_ae3_bridge docs/NANO_QUAD.md); 6.5 x 0.05 = 0.325 keeps it.
+param set-default CA_AIRFRAME 0
+param set-default CA_ROTOR_COUNT 4
+param set-default CA_ROTOR0_PX 0.0389
+param set-default CA_ROTOR0_PY 0.0389
+param set-default CA_ROTOR0_KM 0.05
+param set-default CA_ROTOR1_PX -0.0389
+param set-default CA_ROTOR1_PY -0.0389
+param set-default CA_ROTOR1_KM 0.05
+param set-default CA_ROTOR2_PX 0.0389
+param set-default CA_ROTOR2_PY -0.0389
+param set-default CA_ROTOR2_KM -0.05
+param set-default CA_ROTOR3_PX -0.0389
+param set-default CA_ROTOR3_PY 0.0389
+param set-default CA_ROTOR3_KM -0.05
+
+# ---- motors: DShot300 on outputs 1 to 4 ----
+# TIM0 is outputs 1-4 on this board. Check order and direction with the
+# props off (QGroundControl, Actuators) before the first arming.
+# ceiling_perch holds the ceiling on the rotors' speed: it needs ESC speed
+# telemetry, from bidirectional DShot (PWM_MAIN_TIM0 -7, BDShot300, with
+# DSHOT_MOT_POL1-4 the motors' pole count) or the ESC's telemetry wire on
+# Rx7 (DSHOT_TEL_CFG 103). Without it the perch holds a fixed thrust.
+param set-default PWM_MAIN_FUNC1 101
+param set-default PWM_MAIN_FUNC2 102
+param set-default PWM_MAIN_FUNC3 103
+param set-default PWM_MAIN_FUNC4 104
+param set-default PWM_MAIN_TIM0 -4
+# Unused with DShot; the vehicle's values, for whoever switches to PWM.
+param set-default PWM_MAIN_MIN1 1100
+param set-default PWM_MAIN_MIN2 1100
+param set-default PWM_MAIN_MIN3 1100
+param set-default PWM_MAIN_MIN4 1100
+param set-default PWM_MAIN_MAX1 1900
+param set-default PWM_MAIN_MAX2 1900
+param set-default PWM_MAIN_MAX3 1900
+param set-default PWM_MAIN_MAX4 1900
+
+# ---- battery: 2S (the board's input range starts at 2S) ----
+param set-default BAT1_N_CELLS 2
+param set-default BAT1_V_CHARGED 4.2
+
+# ---- flight control: the Generic 250 Racer's (see TUNING STATUS) ----
+param set-default MC_ROLL_P 8
+param set-default MC_ROLLRATE_P 0.08
+param set-default MC_ROLLRATE_I 0.25
+param set-default MC_ROLLRATE_D 0.001
+param set-default MC_PITCH_P 8
+param set-default MC_PITCHRATE_P 0.08
+param set-default MC_PITCHRATE_D 0.001
+param set-default MC_YAW_P 4
+param set-default MC_ROLLRATE_MAX 1600
+param set-default MC_PITCHRATE_MAX 1600
+param set-default MC_YAWRATE_MAX 1000
+param set-default MPC_MAN_TILT_MAX 60
+param set-default THR_MDL_FAC 0.3
+param set-default IMU_DGYRO_CUTOFF 50
+param set-default IMU_GYRO_CUTOFF 90
+
+# ---- sensors and ports ----
+# TELEM1 (101, UART2) the WiFi bridge, TELEM2 (102, UART4, /dev/ttyS3)
+# the AE3, GPS1's UART1 (201) the ThoneFlow, RC (300, UART5) the receiver.
+# One driver per port: no MAVLink instance on 102, no GPS driver on 201.
+#
+# The two VL53L1X share the board's one I2C port, SDA and SCL of the GPS1
+# connector, with the upward sensor's XSHUT on PC0 of the AUX connector:
+# the board's start-up holds it in shutdown while the downward sensor
+# moves from address 0x29 to 0x30 (SENS_EN_VL53L1X 2). The downward one
+# ranges every 54 ms, the upward one every 37 ms. With only the downward
+# sensor fitted set SENS_EN_VL53L1X 1 and SYS_HAS_NUM_DIST 1.
+param set-default SENS_EN_VL53L1X 2
+param set-default SENS_TFLOW_CFG 201
+param set-default GPS_1_CONFIG 0
+param set-default RC_INPUT_PROTO 6
+# Arming is refused without both range sensors and the flow sensor.
+param set-default SYS_HAS_NUM_DIST 2
+param set-default SYS_HAS_NUM_OF 1
+# The AE3_* parameters exist only in a build with fly_ae3_bridge.
+param set-default -s AE3_TTYS 3
+
+# ---- sensor positions, FRD, from the CAD ----
+# The VL53L1X window 11.5 mm behind and 19.5 mm below the plate's centre,
+# the ThoneFlow lens 0.5 mm behind and 20.9 mm below it. Check against the
+# vehicle as built (pre-flight, hw.mounts). EKF2_MIN_RNG, the reading
+# expected on the ground, stays PX4's 0.1 m until the landed reading is
+# taken on the bench; the CAD says 13.5 mm, under what the sensor resolves.
+param set-default EKF2_RNG_POS_X -0.0115
+param set-default EKF2_RNG_POS_Z 0.0195
+param set-default SENS_FLOW0_POS_X -0.0005
+param set-default SENS_FLOW0_POS_Z 0.0209
+
+# ---- estimator: flow and range, no GNSS, no magnetometer ----
+param set-default SYS_HAS_GPS 0
+param set-default EKF2_GPS_CTRL 0
+param set-default EKF2_MAG_TYPE 5
+param set-default EKF2_OF0_CTRL 1
+# Conditional range aid, as every simulated flight flew.
+param set-default EKF2_RNG_CTRL 1
+# The barometer is the height reference. With the range finder as the
+# REFERENCE the terrain state is unobservable, the optical-flow start gate
+# wants a valid terrain estimate when nothing else aids the horizontal,
+# flow never starts and the takeoff ends in a blind-land failsafe
+# (measured in simulation). With the barometer the range observes terrain
+# and flow starts.
+param set-default EKF2_HGT_REF 0
+# NOT CARRIED OVER from the simulation's airframe: EKF2_RNG_NOISE 0.30,
+# EKF2_RNG_K_GATE 0.3 and EKF2_RNG_A_HMAX 3.5. They were fitted to a
+# simulated pencil ray near walls; the VL53L1X is a 27 degree cone. PX4's
+# values stand until the real sensor has been measured.
+
+# ---- room limits ----
+# 0.3 m/s is what the simulated flights flew. It caps the pilot in
+# Position mode as well: PX4 pulls the manual and cruise speeds down to it
+# at start-up and saves them, so they are written here as it would leave
+# them (under the 3 m/s their descriptions give as the minimum).
+param set-default MPC_XY_VEL_MAX 0.3
+param set-default MPC_VEL_MANUAL 0.3
+param set-default MPC_XY_CRUISE 0.3
+# 15 degrees is the load-bearing one: a bad velocity estimate is answered
+# with tilt, and tilt is what takes the downward range off the floor. PX4's
+# 45 puts the vehicle where the simulated ray read 0.94 m from 2.19 m.
+# Level flight at 0.3 m/s needs a degree or two. Stabilized and Altitude
+# are not under it: there the stick's limit is MPC_MAN_TILT_MAX.
+#
+# 15 is under the 20 that PX4's parameter description gives as the
+# minimum, and the landing speed's 0.4 under its 0.6. QGroundControl
+# flags both; PX4 itself applies them as written (it only limits the tilt
+# from above), and every simulated flight flew them.
+param set-default MPC_TILTMAX_AIR 15
+param set-default MPC_LAND_SPEED 0.4
+# CRUISE_HEIGHT_M of the AE3's config.py, so that nothing moves when the
+# AE3 takes over after a takeoff.
+param set-default MIS_TAKEOFF_ALT 1.9
+# MPC_TKO_RAMP_T stays PX4's 3 s. 1.5 s cut the time without a position
+# source at takeoff from 2.5-3.1 s to 1.6-1.9 s in simulation, against a
+# 4.0 s limit; it is also how the first takeoffs feel, the pilot's to choose.
+
+# ---- pilot and failsafes ----
+# PX4 refuses the arm switch in flight in Position and Offboard: the kill
+# switch is the only stop there. The channels are this transmitter's (arm
+# 5, mode 6, hold 7, Offboard 8, kill 9); the sticks come from the radio
+# calibration.
+param set-default RC_MAP_ARM_SW 5
+param set-default RC_MAP_FLTMODE 6
+param set-default RC_MAP_LOITER_SW 7
+param set-default RC_MAP_OFFB_SW 8
+param set-default RC_MAP_KILL_SW 9
+param set-default MAN_ARM_GESTURE 0
+# Mode switch: Stabilized, Position, Altitude. No Acro.
+param set-default COM_FLTMODE1 8
+param set-default COM_FLTMODE4 2
+param set-default COM_FLTMODE6 1
+# RC loss: Land. Return has no home position indoors.
+param set-default NAV_RCL_ACT 3
+# Offboard loss: after 1 s, to Position mode, the pilot's.
+param set-default COM_OF_LOSS_T 1
+param set-default COM_OBL_RC_ACT 0
+# Losing the WiFi is not a failsafe: the pilot on RC is the authority.
+param set-default NAV_DLL_ACT 0
+
+# ---- ceiling perching (ceiling_perch, where it is built in) ----
+# PERCH_TOP_OFF is how far the upward VL53L1X's window sits under the plane
+# of the duct lips: measure it on the vehicle. The sensor reads nothing
+# closer than 40 mm, so with the window less than about 45 mm under the
+# lips it goes blind before contact and the perch calls contact and holds
+# the seal without it; mounted lower it reads through the contact.
+#
+# NOT SET HERE: COM_RCL_EXCEPT bit 2 and MAN_OVERRIDE_SPD -1, which leave
+# manual control loss and stick takeovers on the ceiling to ceiling_perch
+# (any other mode cannot let go of a sealed ceiling). They apply to every
+# Offboard flight, the AE3's included, where PX4's own RC-loss failsafe
+# and stick takeover are the pilot's safety. Set them for perching
+# flights only.
+
+# ---- telemetry and logging ----
+# The ESP8266 talks at 921600; rate 0 gives MAVLink half the line, about
+# 46 kB/s, for telemetry. The log goes to the SD card, from arming to
+# disarming.
+param set-default MAV_0_CONFIG 101
+param set-default MAV_0_MODE 0
+param set-default MAV_0_RATE 0
+param set-default SER_TEL1_BAUD 921600
+param set-default SDLOG_MODE 0
+# The racer's profile: default set, estimator replay and high rate.
+param set-default SDLOG_PROFILE 19

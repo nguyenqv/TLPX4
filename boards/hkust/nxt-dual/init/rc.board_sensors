@@ -17,3 +17,30 @@ if ! spl06 -I -b 1 -a 0x77 -q start
 then
 	spl06 -I -b 4 -a 0x77 start
 fi
+
+# Two VL53L1X on the one I2C port (SDA and SCL of the GPS1 connector), downward and upward facing
+# (SENS_EN_VL53L1X 2). Both power up at address 0x29. The upward sensor's XSHUT is on PC0 (AUX connector),
+# open drain against the sensor board's pull-up: it is held in shutdown while the downward sensor moves to
+# 0x30, then released to start at 0x29.
+if param compare -s SENS_EN_VL53L1X 2
+then
+	gpio write C0 0 OPENDRAIN
+	usleep 5000
+
+	if vl53l1x -X -a 0x30 -R 25 -t 50 start
+	then
+		gpio write C0 1 OPENDRAIN
+		usleep 5000
+
+		if ! vl53l1x -X -a 0x29 -R 24 -t 33 start
+		then
+			# No sensor at 0x29: the upward one is missing, or its XSHUT is not on PC0 and both moved to
+			# 0x30, where they answer as one. Neither reading can be trusted then.
+			vl53l1x -X -a 0x30 stop
+			echo "ERROR [init] vl53l1x: no upward sensor at 0x29 (XSHUT on PC0?), downward sensor stopped"
+		fi
+
+	else
+		gpio write C0 1 OPENDRAIN
+	fi
+fi
