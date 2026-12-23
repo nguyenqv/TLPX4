@@ -798,9 +798,11 @@ void FlyAe3Bridge::update_setpoint_output(hrt_abstime now)
 	// trajectory_setpoint and offboard_control_mode would switch the
 	// controllers under it, so the bridge stands down, heartbeat included,
 	// from the perch's first phase to its last. A status older than 1 s is
-	// a module that is gone.
+	// a module that is gone. The status can be newer than now, which is read
+	// before the status is: compared this way round, the unsigned difference
+	// does not wrap and call a live perch stale.
 	const bool perching = (
-				      _ceiling_perch_status.timestamp > 0 && now - _ceiling_perch_status.timestamp < 1_s
+				      _ceiling_perch_status.timestamp > 0 && now < _ceiling_perch_status.timestamp + 1_s
 				      && _ceiling_perch_status.phase != ceiling_perch_status_s::PHASE_IDLE
 				      && _ceiling_perch_status.phase != ceiling_perch_status_s::PHASE_DONE
 			      );
