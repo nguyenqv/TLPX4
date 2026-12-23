@@ -53,7 +53,9 @@ constexpr hrt_abstime HANDOVER_RETRY = 500_ms;  // stopped: before asking for th
 
 constexpr float ENGAGE_STREAM_TIME = 0.5f;      // [s] offboard heartbeat before asking for offboard
 constexpr hrt_abstime OFFBOARD_SOURCE_TIMEOUT = 500_ms; // an offboard_control_mode this fresh: its source is live
-constexpr hrt_abstime COMMAND_TIMEOUT = 500_ms; // a ceiling_perch_command older than this is not acted on
+// A ceiling_perch_command older than this is not acted on. Well under the time its sender waits for the perch to
+// report itself, so that a perch it has given up on does not start after all.
+constexpr hrt_abstime COMMAND_TIMEOUT = 200_ms;
 constexpr float HAND_OVER_SPEED = 0.3f;         // [m/s] horizontal speed above which an offboard source's vehicle is not taken
 constexpr float OFFBOARD_RETRY_TIME = 1.f;      // [s] between the requests for offboard
 constexpr int OFFBOARD_REQUESTS = 2;
@@ -246,6 +248,10 @@ void CeilingPerch::Run()
 
 void CeilingPerch::handleStop(const hrt_abstime now)
 {
+	// stopped: the vehicle goes to a mode of the commander's, not back to an offboard source
+	_hand_back = false;
+	_hand_back_offer.reset();
+
 	switch (_phase) {
 	case ceiling_perch_status_s::PHASE_PERCHED:
 	case ceiling_perch_status_s::PHASE_RELEASE:
@@ -587,6 +593,14 @@ bool CeilingPerch::startChecks(const hrt_abstime now, bool hand_back)
 			return false;
 		}
 
+		// The climb flies position setpoints. With the horizontal position too uncertain for the commander (a
+		// source on velocity setpoints flies on), it would take them for a lost offboard signal and leave
+		// offboard mode in mid-air.
+		if (_local_position_invalid) {
+			PX4_ERR("horizontal position too uncertain for position control, not perching");
+			return false;
+		}
+
 	} else if (otherOffboardSource(now)) {
 		// two sources of offboard setpoints would switch the controllers under each other
 		PX4_ERR("another source is sending offboard setpoints, not perching");
@@ -762,6 +776,9 @@ void CeilingPerch::step(const hrt_abstime now)
 					      || (_phase == ceiling_perch_status_s::PHASE_BRAKE) || (_phase == ceiling_perch_status_s::PHASE_CATCH))) {
 		PX4_INFO("pilot taking over: Position mode after the catch");
 		_handover = true;
+		// the pilot's now, not the offboard source's: also should manual control be lost before Position mode
+		_hand_back = false;
+		_hand_back_offer.reset();
 	}
 
 	switch (_phase) {
@@ -1862,7 +1879,9 @@ for the release on ceiling_perch_command. The perch starts from its hover,
 armed and in offboard mode, and after the catch the vehicle is offered back
 (ceiling_perch_status.hand_back): the source takes it by sending its setpoints
 again, and if it sends none for 3 s the vehicle lands. It lands, not offered,
-after a release for the battery, a sensor, a stall or manual control.
+after a release for the battery, a sensor, a stall or manual control. A pilot
+who took over on the sticks has it in Position mode, and a stop gives it to
+Hold, Position mode or Land: neither is offered to the source.
 
 The ceiling_perch_status topic logs the phase, gap and thrust.
 
