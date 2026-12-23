@@ -59,6 +59,7 @@
 #include <uORB/SubscriptionInterval.hpp>
 #include <uORB/SubscriptionMultiArray.hpp>
 #include <uORB/topics/battery_status.h>
+#include <uORB/topics/ceiling_perch_command.h>
 #include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/distance_sensor.h>
 #include <uORB/topics/esc_status.h>
@@ -122,7 +123,8 @@ private:
 	void updateSubscriptions(const hrt_abstime now);
 	void updateSpeedChecks(const hrt_abstime now);
 	void handleRequest(const hrt_abstime now);
-	bool startChecks(const hrt_abstime now);
+	bool startChecks(const hrt_abstime now, bool hand_back);
+	bool otherOffboardSource(const hrt_abstime now);
 	void handleStop(const hrt_abstime now);
 	void step(const hrt_abstime now);
 	bool approachChecks(float time, float commanded_climb, const hrt_abstime now);
@@ -176,6 +178,7 @@ private:
 	// Subscriptions
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 	uORB::Subscription _battery_status_sub{ORB_ID(battery_status)};
+	uORB::Subscription _ceiling_perch_command_sub{ORB_ID(ceiling_perch_command)};
 	uORB::Subscription _esc_status_sub{ORB_ID(esc_status)};
 	uORB::Subscription _failsafe_flags_sub{ORB_ID(failsafe_flags)};
 	uORB::Subscription _hover_thrust_estimate_sub{ORB_ID(hover_thrust_estimate)};
@@ -235,6 +238,7 @@ private:
 	bool _release_requested{false};   ///< 'release' or 'abort' while perched
 	uint8_t _release_reason{ceiling_perch_status_s::RELEASE_NONE};
 	bool _manual_control_seen{false}; ///< manual control has been there on this perch: its loss lands the vehicle
+	bool _hand_back{false};           ///< asked for by an offboard source, which gets the vehicle back after the catch
 	bool _handover{false};            ///< hand over to Position mode after the catch (the pilot took over)
 	bool _handover_requested{false};
 	float _handover_time{NAN};        ///< [s] phase time of the Position mode request
@@ -292,6 +296,7 @@ private:
 	ceiling_perch::Release _release{};
 	ceiling_perch::Brake _brake{};
 	ceiling_perch::Attachment _attachment{};
+	ceiling_perch::HandBack _hand_back_offer{};
 
 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
 

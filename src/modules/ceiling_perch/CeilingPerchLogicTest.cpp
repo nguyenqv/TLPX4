@@ -1431,3 +1431,48 @@ TEST(CeilingPerchLogic, AttachmentNotClearRisingToTheCeiling)
 	catchFor(unknown, t, 0.25f, 0.04f, 0.12f, -0.2f, false);
 	EXPECT_FALSE(unknown.attached());
 }
+
+TEST(CeilingPerchLogic, HandBackTakenWhenTheSourceSends)
+{
+	// offered on the first call; held until the source's setpoints arrive, then stop at once
+	HandBack hand_back;
+	EXPECT_FALSE(hand_back.offered());
+	EXPECT_EQ(hand_back.update(1.f, false), HandBack::State::Offered);
+	EXPECT_TRUE(hand_back.offered());
+
+	for (float t = 1.01f; t < 2.f; t += DT) {
+		EXPECT_EQ(hand_back.update(t, false), HandBack::State::Offered);
+	}
+
+	EXPECT_EQ(hand_back.update(2.f, true), HandBack::State::Taken);
+	EXPECT_FALSE(hand_back.offered());
+
+	// and stays taken
+	EXPECT_EQ(hand_back.update(9.f, false), HandBack::State::Taken);
+}
+
+TEST(CeilingPerchLogic, HandBackExpiresWithoutASource)
+{
+	// no source for 3 s: land
+	HandBack hand_back;
+	hand_back.update(10.f, false);
+	EXPECT_EQ(hand_back.update(12.99f, false), HandBack::State::Offered);
+	EXPECT_EQ(hand_back.update(13.01f, false), HandBack::State::Expired);
+	EXPECT_FALSE(hand_back.offered());
+
+	// a source that comes after that does not get the vehicle
+	EXPECT_EQ(hand_back.update(13.02f, true), HandBack::State::Expired);
+}
+
+TEST(CeilingPerchLogic, HandBackOfferedAgainAfterAReset)
+{
+	// sealed on again in the catch: the offer is void, and made anew after the next release
+	HandBack hand_back;
+	hand_back.update(1.f, false);
+	hand_back.reset();
+	EXPECT_FALSE(hand_back.offered());
+
+	// a source already sending on the very call that offers does not take a vehicle not yet offered
+	EXPECT_EQ(hand_back.update(5.f, true), HandBack::State::Offered);
+	EXPECT_EQ(hand_back.update(5.01f, true), HandBack::State::Taken);
+}

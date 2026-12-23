@@ -53,6 +53,7 @@ void LoggedTopics::add_default_topics()
 	add_topic_multi("battery_info", 5000, 3);
 	add_optional_topic("camera_capture");
 	add_optional_topic("camera_trigger");
+	add_topic("ceiling_perch_command"); // not optional, as its status: ceiling_perch is started after the logger
 	add_topic("ceiling_perch_status"); // not optional: ceiling_perch is started after the logger
 	add_topic("cellular_status", 200);
 	add_topic("commander_state");

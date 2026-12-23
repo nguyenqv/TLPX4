@@ -53,6 +53,7 @@ set(msg_files
 	CameraStatus.msg
 	CameraTrigger.msg
 	CanInterfaceStatus.msg
+	CeilingPerchCommand.msg
 	CeilingPerchStatus.msg
 	CellularStatus.msg
 	CollisionConstraints.msg

@@ -53,6 +53,8 @@ constexpr hrt_abstime HANDOVER_RETRY = 500_ms;  // stopped: before asking for th
 
 constexpr float ENGAGE_STREAM_TIME = 0.5f;      // [s] offboard heartbeat before asking for offboard
 constexpr hrt_abstime OFFBOARD_SOURCE_TIMEOUT = 500_ms; // an offboard_control_mode this fresh: its source is live
+constexpr hrt_abstime COMMAND_TIMEOUT = 500_ms; // a ceiling_perch_command older than this is not acted on
+constexpr float HAND_OVER_SPEED = 0.3f;         // [m/s] horizontal speed above which an offboard source's vehicle is not taken
 constexpr float OFFBOARD_RETRY_TIME = 1.f;      // [s] between the requests for offboard
 constexpr int OFFBOARD_REQUESTS = 2;
 constexpr float OFFBOARD_WAIT = 2.f;            // [s] for offboard after the first request
@@ -125,6 +127,13 @@ const char *phaseName(uint8_t phase)
 
 	default: return "unknown";
 	}
+}
+// After which ends of a perch the vehicle goes back to the offboard source that asked for it: the ones a sound
+// vehicle with sound sensors comes out of. After the others it lands, as it does without a source.
+bool handBackAfter(uint8_t reason)
+{
+	return (reason == ceiling_perch_status_s::RELEASE_TIME) || (reason == ceiling_perch_status_s::RELEASE_COMMAND)
+	       || (reason == ceiling_perch_status_s::RELEASE_DETACHED) || (reason == ceiling_perch_status_s::RELEASE_NO_CEILING);
 }
 } // namespace
 
@@ -423,7 +432,22 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 	while ((pending != static_cast<int>(Request::None))
 	       && !_request.compare_exchange(&pending, static_cast<int>(Request::None))) {}
 
-	const Request request = static_cast<Request>(pending);
+	Request request = static_cast<Request>(pending);
+	bool hand_back = false;
+
+	// else an offboard source's (the AE3 bridge): the same requests, and it may ask for the vehicle back
+	ceiling_perch_command_s command;
+
+	if ((request == Request::None) && _ceiling_perch_command_sub.update(&command)
+	    && (now < command.timestamp + COMMAND_TIMEOUT)) {
+		if (command.command == ceiling_perch_command_s::COMMAND_PERCH) {
+			request = Request::Perch;
+			hand_back = command.hand_back;
+
+		} else if (command.command == ceiling_perch_command_s::COMMAND_RELEASE) {
+			request = Request::Release;
+		}
+	}
 
 	switch (request) {
 	case Request::None:
@@ -435,10 +459,12 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 			break;
 		}
 
-		if (!startChecks(now)) {
+		if (!startChecks(now, hand_back)) {
 			break;
 		}
 
+		_hand_back = hand_back;
+		_hand_back_offer.reset();
 		_from_ground = !armed();
 		_perch_start = now;
 		_nav_state_at_start = _vehicle_status.nav_state;
@@ -501,8 +527,8 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		case ceiling_perch_status_s::PHASE_TAKEOFF:
 		case ceiling_perch_status_s::PHASE_CLIMB:
 		case ceiling_perch_status_s::PHASE_CREEP:
-			// not perched yet: a release is an abort, below the ceiling and land
-			PX4_WARN("not perched yet: stopping the climb and landing");
+			// not perched yet: a release is an abort, below the ceiling and land (or back to the offboard source)
+			PX4_WARN("not perched yet: stopping the climb%s", _hand_back ? "" : " and landing");
 			abortClimb(ceiling_perch_status_s::RELEASE_COMMAND, now);
 			break;
 
@@ -519,7 +545,16 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 	}
 }
 
-bool CeilingPerch::startChecks(const hrt_abstime now)
+bool CeilingPerch::otherOffboardSource(const hrt_abstime now)
+{
+	// the latest offboard_control_mode is not this module's own, and fresh
+	offboard_control_mode_s offboard_control_mode;
+	return _offboard_control_mode_sub.copy(&offboard_control_mode)
+	       && (offboard_control_mode.timestamp != _offboard_mode_published)
+	       && (now < offboard_control_mode.timestamp + OFFBOARD_SOURCE_TIMEOUT);
+}
+
+bool CeilingPerch::startChecks(const hrt_abstime now, bool hand_back)
 {
 	if (!_vehicle_local_position.xy_valid || !_vehicle_local_position.z_valid || !_vehicle_local_position.v_z_valid) {
 		PX4_ERR("no local position, not perching");
@@ -536,12 +571,24 @@ bool CeilingPerch::startChecks(const hrt_abstime now)
 		return false;
 	}
 
-	// two sources of offboard setpoints would switch the controllers under each other
-	offboard_control_mode_s offboard_control_mode;
+	if (hand_back) {
+		// From the hover of the offboard source that asks: it stops its setpoints once this perch reports itself
+		// flying, so no cycle goes without. It must be flying the vehicle, and holding it still.
+		if (!armed() || !inOffboard() || _vehicle_land_detected.landed) {
+			PX4_ERR("not flying in offboard mode, not perching");
+			return false;
+		}
 
-	if (_offboard_control_mode_sub.copy(&offboard_control_mode)
-	    && (offboard_control_mode.timestamp != _offboard_mode_published) && (now >= offboard_control_mode.timestamp)
-	    && (now - offboard_control_mode.timestamp < OFFBOARD_SOURCE_TIMEOUT)) {
+		const float speed = sqrtf(_vehicle_local_position.vx * _vehicle_local_position.vx
+					  + _vehicle_local_position.vy * _vehicle_local_position.vy);
+
+		if (!_vehicle_local_position.v_xy_valid || (speed > HAND_OVER_SPEED)) {
+			PX4_ERR("moving at %.1f m/s, not perching", (double)speed);
+			return false;
+		}
+
+	} else if (otherOffboardSource(now)) {
+		// two sources of offboard setpoints would switch the controllers under each other
 		PX4_ERR("another source is sending offboard setpoints, not perching");
 		return false;
 	}
@@ -943,9 +990,11 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 	_z_contact = _vehicle_local_position.z;
 	_contact_time = perchTime(now);
 	_attachment.contact();
-	// a hand-over asked for before this contact is void: the catch after the next release asks again
+	// a hand-over asked for before this contact is void, and so is an offer to an offboard source: the catch after
+	// the next release asks and offers again
 	_handover_requested = false;
 	_handover_time = NAN;
+	_hand_back_offer.reset();
 
 	// the hover thrust the perch's thrusts are fractions of: the steady climb's (not one that ended pushing against
 	// something), else the estimator's
@@ -1128,6 +1177,7 @@ void CeilingPerch::startRelease(uint8_t reason, const hrt_abstime now)
 	}
 
 	_release_reason = reason;
+	_hand_back = _hand_back && handBackAfter(reason);
 	_release_attempts++;
 	_z_release = _vehicle_local_position.z;
 	// the heading now: without a magnetometer it may have drifted over a long perch
@@ -1237,6 +1287,9 @@ void CeilingPerch::stepCatch(float t, const hrt_abstime now)
 		PX4_WARN("horizontal position too uncertain for position control: catching on velocity");
 	}
 
+	// the vehicle offered back: the source's setpoints, looked for before this cycle's own are published over them
+	const bool source_sending = _hand_back_offer.offered() && otherOffboardSource(now);
+
 	if (_catch_on_velocity) {
 		publishHeight(_z_catch, now);
 
@@ -1271,17 +1324,46 @@ void CeilingPerch::stepCatch(float t, const hrt_abstime now)
 			PX4_WARN("on the ceiling again after a release: hover thrust taken as %.3f", (double)_hover_thrust_ref);
 		}
 
+		// let go once more, as from a perch; an offboard source still gets the vehicle back after it
+		const bool hand_back = _hand_back;
 		contact(now, false);
 		startRelease(ceiling_perch_status_s::RELEASE_STALL, now);
+		_hand_back = hand_back;
 		return;
 	}
 
-	// To the pilot only once seen clear: Position mode could not let go of a vehicle still on the ceiling. Never
-	// seen clear (no upward reading), as late as the landing, when the check above has had its time.
-	const float catch_time = (_handover && !_attachment.attached()) ? HANDOVER_CATCH_TIME : CATCH_TIME;
+	// To the pilot, or back to the offboard source, only once seen clear: neither could let go of a vehicle still
+	// on the ceiling. Never seen clear (no upward reading), as late as the landing, when the check above has had
+	// its time.
+	const float catch_time = ((_handover || _hand_back) && !_attachment.attached()) ? HANDOVER_CATCH_TIME : CATCH_TIME;
 
 	if (t > catch_time) {
-		if (!_handover) {
+		if (!_handover && _hand_back) {
+			// Held for the offboard source that asked for the perch. It takes the vehicle by sending its setpoints
+			// again, and this module stops in that cycle; a source that has gone leaves it to land.
+			const bool offered = _hand_back_offer.offered();
+
+			switch (_hand_back_offer.update(t, source_sending)) {
+			case HandBack::State::Taken:
+				PX4_INFO("handed back to the offboard source");
+				enter(ceiling_perch_status_s::PHASE_DONE, now);
+				break;
+
+			case HandBack::State::Expired:
+				PX4_WARN("the offboard source did not take the vehicle back: landing");
+				_hand_back = false;
+				enter(ceiling_perch_status_s::PHASE_LAND, now);
+				break;
+
+			default:
+				if (!offered) {
+					PX4_INFO("offering the vehicle back to the offboard source");
+				}
+
+				break;
+			}
+
+		} else if (!_handover) {
 			enter(ceiling_perch_status_s::PHASE_LAND, now);
 
 		} else if (!_handover_requested) {
@@ -1365,6 +1447,7 @@ void CeilingPerch::abortClimb(uint8_t reason, const hrt_abstime now)
 	const float z = _vehicle_local_position.z;
 	const float catch_gap = _param_perch_catch_gap.get();
 	_release_reason = reason;
+	_hand_back = _hand_back && handBackAfter(reason);
 	_z_catch = z;
 
 	// out of the ceiling's suction: the catch gap below the last ceiling the sensor read
@@ -1399,10 +1482,11 @@ void CeilingPerch::enter(Phase phase, const hrt_abstime now)
 		_catch_held.reset();
 	}
 
-	// a new perch, or the vehicle given to another mode, or over: not this module's to let go
+	// a new perch, or the vehicle given to another mode, or over: not this module's to let go, nor to offer
 	if ((phase == ceiling_perch_status_s::PHASE_ENGAGE) || (phase == ceiling_perch_status_s::PHASE_LAND)
 	    || (phase == ceiling_perch_status_s::PHASE_DONE)) {
 		_attachment.reset();
+		_hand_back_offer.reset();
 	}
 }
 
@@ -1583,6 +1667,7 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 	status.timestamp_sample = _sensor_timestamp;
 	status.phase = _phase;
 	status.attached = _attachment.attached();
+	status.hand_back = _hand_back_offer.offered();
 	status.gap = _gap;
 	status.gap_last_valid = _contact_detector.lastValidGap();
 	status.sensor_quality = _sensor_quality;
@@ -1771,6 +1856,13 @@ landing or ends. Anything else that leaves offboard mode on the ceiling (a mode
 switch, another failsafe) still gives the vehicle to a mode that cannot let go;
 a disarm stops it. Stopped in the air, it asks for Hold, else Position mode
 (with manual control), else Land.
+
+An offboard source that flies the vehicle (the AE3 bridge) asks for a perch and
+for the release on ceiling_perch_command. The perch starts from its hover,
+armed and in offboard mode, and after the catch the vehicle is offered back
+(ceiling_perch_status.hand_back): the source takes it by sending its setpoints
+again, and if it sends none for 3 s the vehicle lands. It lands, not offered,
+after a release for the battery, a sensor, a stall or manual control.
 
 The ceiling_perch_status topic logs the phase, gap and thrust.
 

@@ -38,9 +38,9 @@
  * vehicle's top and a flat ceiling from an upward distance reading, the checks
  * on the way up, the contact and detachment detectors, the hold on the ceiling
  * (rotor speed loop, top-ups, seal monitor, holding-speed probe), the release,
- * the brake, and whether the vehicle is attached to the ceiling. Thrusts are
- * fractions of the hover thrust, rotor speeds fractions of the mean measured in
- * the climb.
+ * the brake, whether the vehicle is attached to the ceiling, and the vehicle
+ * offered back to an offboard source. Thrusts are fractions of the hover
+ * thrust, rotor speeds fractions of the mean measured in the climb.
  */
 
 #pragma once
@@ -1397,6 +1397,69 @@ private:
 	Config _config{};
 	bool _attached{false};
 	int _readings{0};
+	float _since{NAN};
+};
+
+/**
+ * The vehicle offered back to the offboard source that asked for the perch.
+ *
+ * After the catch the vehicle is held and offered. The source takes it by
+ * sending its own setpoints again, and the holding stops at once, so that no
+ * cycle goes without setpoints. A source that sends none for a time has gone:
+ * the vehicle is to land instead.
+ */
+class HandBack
+{
+public:
+	enum class State : uint8_t {
+		Idle,    ///< not offered
+		Offered, ///< held for the source
+		Taken,   ///< the source sends its setpoints: stop
+		Expired, ///< no source: land
+	};
+
+	struct Config {
+		float wait{3.f}; ///< [s] for the source to take the vehicle
+	};
+
+	HandBack() = default;
+	explicit HandBack(const Config &config) : _config(config) {}
+
+	void reset()
+	{
+		_state = State::Idle;
+		_since = NAN;
+	}
+
+	/**
+	 * Offers the vehicle (once: later calls change nothing) and follows the offer.
+	 *
+	 * @param time [s] monotonic time
+	 * @param source_sending whether another source's offboard setpoints arrive
+	 */
+	State update(float time, bool source_sending)
+	{
+		if (_state == State::Idle) {
+			_state = State::Offered;
+			_since = time;
+
+		} else if (_state == State::Offered) {
+			if (source_sending) {
+				_state = State::Taken;
+
+			} else if (time - _since > _config.wait) {
+				_state = State::Expired;
+			}
+		}
+
+		return _state;
+	}
+
+	bool offered() const { return _state == State::Offered; }
+
+private:
+	Config _config{};
+	State _state{State::Idle};
 	float _since{NAN};
 };
 
