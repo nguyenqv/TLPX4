@@ -242,12 +242,19 @@ param set-default NAV_DLL_ACT 0
 # lips it goes blind before contact and the perch calls contact and holds
 # the seal without it; mounted lower it reads through the contact.
 #
-# NOT SET HERE: COM_RCL_EXCEPT bit 2 and MAN_OVERRIDE_SPD -1, which leave
-# manual control loss and stick takeovers on the ceiling to ceiling_perch
-# (any other mode cannot let go of a sealed ceiling). They apply to every
-# Offboard flight, the AE3's included, where PX4's own RC-loss failsafe
-# and stick takeover are the pilot's safety. Set them for perching
-# flights only.
+# COM_RCL_EXCEPT and MAN_OVERRIDE_SPD stay at their defaults. On a ceiling
+# no mode but ceiling_perch can let go, so from contact until the catch
+# has read the ceiling above the vehicle again the commander itself leaves
+# manual control loss and the sticks to ceiling_perch. In the perch's own
+# climb and in every other Offboard flight, the AE3's included, PX4's
+# RC-loss failsafe and stick takeover act as usual.
+#
+# What still takes a vehicle on the ceiling out of ceiling_perch's hands,
+# into a mode that cannot let go: the mode and Offboard switches, a mode
+# command from the ground station, and any other failsafe set to act
+# (battery, data link: both only warn here). On the ceiling the ways down
+# are a stick past half travel, 'ceiling_perch release' and the kill
+# switch.
 
 # ---- telemetry and logging ----
 # The ESP8266 talks at 921600; rate 0 gives MAVLink half the line, about
