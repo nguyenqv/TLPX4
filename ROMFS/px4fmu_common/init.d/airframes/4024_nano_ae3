@@ -255,6 +255,10 @@ param set-default NAV_DLL_ACT 0
 # (battery, data link: both only warn here). On the ceiling the ways down
 # are a stick past half travel, 'ceiling_perch release' and the kill
 # switch.
+#
+# The AE3 can start a perch itself, from its hover, and has the vehicle
+# back in Offboard after the catch: AE3_PERCH_EN 1 (off by default), and
+# PERCH_HOLD_T -1 for the AE3 to say when to let go.
 
 # ---- telemetry and logging ----
 # The ESP8266 talks at 921600; rate 0 gives MAVLink half the line, about
