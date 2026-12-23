@@ -1761,11 +1761,16 @@ PERCH_CATCH_GAP below the ceiling and lands (descending itself if the land mode
 is refused), or after a stick takeover hands over in Position mode once the
 upward sensor reads the ceiling above the vehicle again.
 
-For perching flights set COM_RCL_EXCEPT bit 2 (offboard), so manual control loss
-is left to this module, and MAN_OVERRIDE_SPD to -1, so the sticks are: no other
-mode can let go of the ceiling. Leaving offboard mode hands the vehicle back at
-once; a disarm stops it. Stopped in the air, it asks for Hold, else Position
-mode (with manual control), else Land.
+No other mode can let go of the ceiling. So from contact until the catch has
+read the ceiling 0.08 m above the vehicle again (ceiling_perch_status.attached)
+the commander leaves a manual control loss and the sticks to this module: no
+manual control loss failsafe and no stick override then, with COM_RCL_EXCEPT
+and MAN_OVERRIDE_SPD as they are for every other flight. Before contact and
+once clear, PX4 acts as in any offboard flight, and this module follows its
+landing or ends. Anything else that leaves offboard mode on the ceiling (a mode
+switch, another failsafe) still gives the vehicle to a mode that cannot let go;
+a disarm stops it. Stopped in the air, it asks for Hold, else Position mode
+(with manual control), else Land.
 
 The ceiling_perch_status topic logs the phase, gap and thrust.
 

@@ -65,6 +65,7 @@
 #include <uORB/topics/action_request.h>
 #include <uORB/topics/airspeed.h>
 #include <uORB/topics/battery_status.h>
+#include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/cpuload.h>
 #include <uORB/topics/distance_sensor.h>
 #include <uORB/topics/iridiumsbd_status.h>
@@ -193,6 +194,12 @@ private:
 
 	void vtolStatusUpdate();
 
+	/**
+	 * Whether ceiling_perch has the vehicle on a ceiling, where no other flight mode can let go: a manual control
+	 * loss and the sticks are then left to it (see CeilingPerchAttached.hpp).
+	 */
+	void ceilingPerchStatusUpdate();
+
 	void updateTunes();
 
 	void checkWorkerThread();
@@ -276,6 +283,12 @@ private:
 
 	bool _failsafe_user_override_request{false}; ///< override request due to stick movements
 
+	bool _ceiling_perch_attached{false}; ///< ceiling_perch has the vehicle on a ceiling, in offboard mode
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+	bool _ceiling_perch_status_attached {false}; ///< the latest ceiling_perch_status.attached
+	hrt_abstime _ceiling_perch_status_timestamp{0};
+#endif // CONFIG_MODULES_CEILING_PERCH
+
 	bool _open_drone_id_system_lost{true};
 	bool _onboard_controller_lost{false};
 	bool _parachute_system_lost{true};
@@ -319,6 +332,10 @@ private:
 #if defined(BOARD_HAS_POWER_CONTROL)
 	uORB::Subscription					_power_button_state_sub {ORB_ID(power_button_state)};
 #endif // BOARD_HAS_POWER_CONTROL
+
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+	uORB::Subscription					_ceiling_perch_status_sub {ORB_ID(ceiling_perch_status)};
+#endif // CONFIG_MODULES_CEILING_PERCH
 
 	uORB::SubscriptionData<mission_result_s>		_mission_result_sub{ORB_ID(mission_result)};
 	uORB::SubscriptionData<offboard_control_mode_s>		_offboard_control_mode_sub{ORB_ID(offboard_control_mode)};

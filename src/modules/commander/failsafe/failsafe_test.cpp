@@ -1580,3 +1580,154 @@ INSTANTIATE_TEST_SUITE_P(EmergencyActions, ContGeofenceTakeoverTest, ::testing::
 				 ContGeofenceTakeoverCase{"EmergencyHold", kHold, Action::Hold, false},
 				 ContGeofenceTakeoverCase{"EmergencyWarning", kWarning, Action::Warn, true}),
 			 caseName<ContGeofenceTakeoverCase>);
+
+// On a ceiling no flight mode but ceiling_perch's own release lets go of the vehicle, so manual control loss is
+// left to ceiling_perch while it has the vehicle there, in offboard mode, and acts once the vehicle is clear.
+class CeilingPerchFailsafeTest : public FailsafeTest
+{
+public:
+	void SetUp() override
+	{
+		FailsafeTest::SetUp();
+
+		// Land on manual control loss, no exception for offboard mode, manual control in use: as a vehicle that
+		// perches and also flies other offboard flights.
+		const int32_t nav_rcl_act = 3;
+		const int32_t com_rcl_except = 0;
+		const int32_t com_rc_in_mode = 1;
+		param_set(param_handle(px4::params::NAV_RCL_ACT), &nav_rcl_act);
+		param_set(param_handle(px4::params::COM_RCL_EXCEPT), &com_rcl_except);
+		param_set(param_handle(px4::params::COM_RC_IN_MODE), &com_rc_in_mode);
+
+		_flags = {};
+		mode_util::getModeRequirements(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING, _flags);
+		// no global position (optical flow): Hold cannot run, so the action is taken without the Hold delay
+		_flags.global_position_invalid = true;
+		_flags.global_position_invalid_relaxed = true;
+		_state = {};
+		_state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_OFFBOARD;
+		_state.vehicle_type = vehicle_status_s::VEHICLE_TYPE_ROTARY_WING;
+	}
+
+	void TearDown() override
+	{
+		param_reset(param_handle(px4::params::COM_RC_IN_MODE));
+		param_reset(param_handle(px4::params::COM_RCL_EXCEPT));
+		param_reset(param_handle(px4::params::NAV_RCL_ACT));
+	}
+
+	// Armed in offboard mode with manual control, as a perch starts.
+	void arm(Failsafe &failsafe)
+	{
+		update(failsafe);
+		_state.armed = true;
+		ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+	}
+
+	FailsafeBase::Action update(Failsafe &failsafe)
+	{
+		_time += 10_ms;
+		failsafe.update(_time, _state, false, false, _flags);
+		return failsafe.selectedAction();
+	}
+
+	failsafe_flags_s _flags{};
+	FailsafeBase::State _state{};
+	hrt_abstime _time{5_s};
+};
+
+TEST_F(CeilingPerchFailsafeTest, ManualControlLossInOffboardLands)
+{
+	// any other offboard flight, and a perch before contact: the failsafe as ever
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_flags.manual_control_signal_lost = true;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+	EXPECT_TRUE(failsafe.inFailsafe());
+}
+
+TEST_F(CeilingPerchFailsafeTest, ManualControlLossInOffboardHoldsFirstWithGlobalPosition)
+{
+	// with a global position Hold runs for COM_FAIL_ACT_T before the landing
+	_flags.global_position_invalid = false;
+	_flags.global_position_invalid_relaxed = false;
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_flags.manual_control_signal_lost = true;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Hold);
+	_time += 5_s;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+}
+
+TEST_F(CeilingPerchFailsafeTest, ManualControlLossLeftToCeilingPerchWhileAttached)
+{
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_state.ceiling_perch_attached = true;
+	ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+
+	// lost on the ceiling: no action, for as long as the vehicle is attached
+	_flags.manual_control_signal_lost = true;
+
+	for (int i = 0; i < 1000; i++) {
+		ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+		ASSERT_FALSE(failsafe.inFailsafe());
+	}
+
+	// clear of the ceiling with manual control still lost: the failsafe acts in that update
+	_state.ceiling_perch_attached = false;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+	EXPECT_TRUE(failsafe.inFailsafe());
+}
+
+TEST_F(CeilingPerchFailsafeTest, ManualControlBackWhileAttachedLeavesNoAction)
+{
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_state.ceiling_perch_attached = true;
+	_flags.manual_control_signal_lost = true;
+	ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+
+	// back before the vehicle is clear: nothing was latched
+	_flags.manual_control_signal_lost = false;
+	ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+	_state.ceiling_perch_attached = false;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::None);
+	EXPECT_FALSE(failsafe.inFailsafe());
+}
+
+TEST_F(CeilingPerchFailsafeTest, ManualControlLossBeforeContactIsNotUndone)
+{
+	// Lost in the climb: the landing is latched, and attached reported afterwards would not take it back. (The
+	// commander does not report it then: the vehicle is in the landing's mode, no longer in offboard mode.)
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_flags.manual_control_signal_lost = true;
+	ASSERT_EQ(update(failsafe), FailsafeBase::Action::Land);
+
+	_state.ceiling_perch_attached = true;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+
+	// nor does manual control coming back, as for any landing on its loss
+	_state.ceiling_perch_attached = false;
+	_flags.manual_control_signal_lost = false;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+}
+
+TEST_F(CeilingPerchFailsafeTest, AttachedOnlyCountsInOffboard)
+{
+	// attached reported while the pilot flies another mode (it should not be): the failsafe as ever
+	_state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_AUTO_LAND;
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_state.ceiling_perch_attached = true;
+	_flags.manual_control_signal_lost = true;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+	EXPECT_TRUE(failsafe.inFailsafe());
+}

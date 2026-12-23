@@ -43,6 +43,7 @@
 /* commander module headers */
 #include "Arming/ArmAuthorization/ArmAuthorization.h"
 #include "calibration_routines.h"
+#include "CeilingPerchAttached.hpp"
 #include "commander_helper.h"
 #include "esc_calibration.h"
 #define DEFINE_GET_PX4_CUSTOM_MODE
@@ -2095,6 +2096,8 @@ void Commander::run()
 
 		checkForMissionUpdate();
 
+		ceilingPerchStatusUpdate();
+
 		manualControlCheck();
 
 		manualControlLossModeSwitch();
@@ -2410,6 +2413,22 @@ void Commander::landDetectorUpdate()
 	}
 }
 
+void Commander::ceilingPerchStatusUpdate()
+{
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+	ceiling_perch_status_s ceiling_perch_status;
+
+	if (_ceiling_perch_status_sub.update(&ceiling_perch_status)) {
+		_ceiling_perch_status_attached = ceiling_perch_status.attached;
+		_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
+	}
+
+	// every cycle: a status that stops coming must not keep the commander standing back
+	_ceiling_perch_attached = ceiling_perch_attached::inOffboard(_ceiling_perch_status_attached,
+				  _ceiling_perch_status_timestamp, hrt_absolute_time(), isArmed(), _vehicle_status.nav_state);
+#endif // CONFIG_MODULES_CEILING_PERCH
+}
+
 void Commander::safetyButtonUpdate()
 {
 	const bool safety_changed = _safety.safetyButtonHandler();
@@ -2584,6 +2603,7 @@ bool Commander::handleModeIntentionAndFailsafe()
 	state.vtol_in_transition_mode = _vehicle_status.in_transition_mode;
 	state.mission_finished = _mission_result_sub.get().finished;
 	state.user_intended_mode = _user_mode_intention.get();
+	state.ceiling_perch_attached = _ceiling_perch_attached;
 
 	_position_setpoint_triplet_sub.update();
 	const position_setpoint_s &current_setpoint = _position_setpoint_triplet_sub.get().current;
@@ -3212,7 +3232,9 @@ void Commander::manualControlCheck()
 			const bool rotary_wing = (_vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
 			const bool overridable_mode = _vehicle_control_mode.flag_control_auto_enabled || _vehicle_control_mode.flag_control_offboard_enabled;
 
-			if (manual_control_setpoint.sticks_moving && rotary_wing && overridable_mode) {
+			// Not while ceiling_perch has the vehicle on a ceiling: Position mode could not let go of it. The
+			// pilot takes over through ceiling_perch there, which lets go first.
+			if (manual_control_setpoint.sticks_moving && rotary_wing && overridable_mode && !_ceiling_perch_attached) {
 				// If no failsafe is active, directly change the mode, otherwise pass the request to the failsafe state machine
 				if (_failsafe.selectedAction() <= FailsafeBase::Action::Warn) {
 					if (_user_mode_intention.change(vehicle_status_s::NAVIGATION_STATE_POSCTL, ModeChangeSource::User, true)) {
