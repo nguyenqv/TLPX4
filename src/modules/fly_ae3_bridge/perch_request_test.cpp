@@ -61,7 +61,7 @@ TEST(PerchRequest, AsksOnceForOneSettingOfTheFlag)
 	EXPECT_EQ(request.update(hovering(12020000)), Ask::Perch);
 }
 
-TEST(PerchRequest, ReleasesOnceWhenTheFlagIsCleared)
+TEST(PerchRequest, ReleasesWhenTheFlagIsCleared)
 {
 	PerchRequest request;
 	ASSERT_EQ(request.update(hovering(1000000)), Ask::Perch);
@@ -80,6 +80,54 @@ TEST(PerchRequest, ReleasesOnceWhenTheFlagIsCleared)
 	EXPECT_EQ(request.update(hovering(7020000)), Ask::Perch);
 }
 
+TEST(PerchRequest, AsksAgainWhileTheReleaseHasNotLetGo)
+{
+	PerchRequest request;
+	ASSERT_EQ(request.update(hovering(1000000)), Ask::Perch);
+	ASSERT_EQ(request.update(perching(1020000, true)), Ask::None);
+	ASSERT_EQ(request.update(perching(5000000, false)), Ask::Release);
+
+	// still on the ceiling with the flag cleared: asked again, twice a second and no more often
+	int asked = 0;
+
+	for (uint64_t t = 5020000; t <= 7000000; t += 20000) {
+		const Ask ask = request.update(perching(t, false));
+		EXPECT_NE(ask, Ask::Perch);
+		asked += (ask == Ask::Release) ? 1 : 0;
+	}
+
+	EXPECT_EQ(asked, 3);	// 5.52 s, 6.04 s, 6.56 s
+
+	// the flag set again: the AE3 wants to stay, so nothing is asked, however long
+	for (uint64_t t = 7020000; t <= 9000000; t += 20000) {
+		EXPECT_EQ(request.update(perching(t, true)), Ask::None);
+	}
+
+	// and cleared again: let go at once
+	EXPECT_EQ(request.update(perching(9020000, false)), Ask::Release);
+	EXPECT_TRUE(request.flying());
+}
+
+TEST(PerchRequest, SeesAReleaseThroughOnAQuietLink)
+{
+	// the AE3 asked for the release and then went quiet, with the vehicle still on the ceiling: asked again
+	PerchRequest request;
+	ASSERT_EQ(request.update(hovering(1000000)), Ask::Perch);
+	ASSERT_EQ(request.update(perching(1020000, true)), Ask::None);
+	ASSERT_EQ(request.update(perching(5000000, false)), Ask::Release);
+
+	PerchRequest::Input quiet = perching(5400000, false);
+	quiet.command_new = false;
+	EXPECT_EQ(request.update(quiet), Ask::None);
+	quiet.now_us = 5520000;
+	EXPECT_EQ(request.update(quiet), Ask::Release);
+
+	// let go: nothing more
+	quiet.now_us = 6200000;
+	quiet.perch_releasable = false;
+	EXPECT_EQ(request.update(quiet), Ask::None);
+}
+
 TEST(PerchRequest, NoReleaseOnceThePerchIsEndingByItself)
 {
 	// cleared in the brake or the catch of a perch that let go on its own: a release means nothing there
@@ -88,6 +136,22 @@ TEST(PerchRequest, NoReleaseOnceThePerchIsEndingByItself)
 	ASSERT_EQ(request.update(perching(1020000, true)), Ask::None);
 	EXPECT_EQ(request.update(perching(5000000, false, false)), Ask::None);
 	EXPECT_TRUE(request.flying());
+
+	// sealed on again in that catch, the flag still cleared: now it does
+	EXPECT_EQ(request.update(perching(5020000, false, false)), Ask::None);
+	EXPECT_EQ(request.update(perching(5040000, false, true)), Ask::Release);
+}
+
+TEST(PerchRequest, NeverReleasesAPerchItDidNotAskFor)
+{
+	// the shell or a GCS started this perch; the AE3's flag comes and goes during it
+	PerchRequest request;
+
+	for (uint64_t t = 1000000; t < 5000000; t += 20000) {
+		EXPECT_EQ(request.update(perching(t, (t / 500000) % 2 == 0)), Ask::None);
+		EXPECT_FALSE(request.flying());
+		EXPECT_FALSE(request.refused());
+	}
 }
 
 TEST(PerchRequest, ALostLinkDoesNotRelease)

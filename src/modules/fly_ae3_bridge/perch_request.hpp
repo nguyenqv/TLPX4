@@ -11,11 +11,15 @@ namespace ae3nav
 // cleared, off it. A perch is asked for once per setting of the flag, when
 // the operator has opted in (AE3_PERCH_EN), the command asks for no motion,
 // the bridge is flying the vehicle in Offboard and it holds still, and no
-// perch is flying. The release is asked for once, when a valid command
-// comes with the flag cleared while that perch can still be let go.
+// perch is flying. The release is asked for when a valid command comes
+// with the flag cleared while that perch can still be let go, and again,
+// no more often than twice a second, for as long as the flag stays cleared
+// and the perch on its way up or on the ceiling: a release can fail to let
+// go, and nothing else would then end the perch.
 //
 // Only a valid command moves the flag. Commands that stop coming change
-// nothing: a perch is not let go because the link went quiet.
+// nothing: a perch is not let go because the link went quiet, and a release
+// the AE3 did ask for is seen through without it.
 //
 // Refused is told to the AE3 in FC_STATE for as long as it keeps the flag
 // set: the operator has not opted in, or ceiling_perch did not start the
@@ -49,12 +53,13 @@ public:
 		Ask ask = Ask::None;
 
 		if (in.command_new && !in.requested) {
-			// Cleared. The perch asked for here is let go, once: also one
-			// not reported yet, which may be starting. Whatever else was
+			// Cleared. The perch asked for here is let go: also one not
+			// reported yet, which may be starting. Whatever else was
 			// pending is over.
 			if (_state == State::Asked || _state == State::Flying) {
 				if (_state == State::Asked || in.perch_releasable) {
 					ask = Ask::Release;
+					_released_at = in.now_us;
 				}
 
 				_state = State::Releasing;
@@ -108,6 +113,15 @@ public:
 			// over, or never started (a perch let go before it was reported)
 			if (!in.perch_active && in.now_us > _asked_at + kStartWaitUs) {
 				_state = State::Idle;
+
+			} else if (ask == Ask::None && !in.requested && in.perch_releasable
+				   && in.now_us > _released_at + kStartWaitUs) {
+				// Still, or again, on its way up or on the ceiling with
+				// the flag cleared (the perch was letting go for a reason
+				// of its own when the flag went, or the release did not
+				// let go): ask again.
+				ask = Ask::Release;
+				_released_at = in.now_us;
 			}
 
 			break;
@@ -136,6 +150,7 @@ private:
 
 	State _state{State::Idle};
 	uint64_t _asked_at{0};
+	uint64_t _released_at{0};
 };
 
 } // namespace ae3nav
