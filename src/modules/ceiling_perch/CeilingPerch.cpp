@@ -206,12 +206,12 @@ void CeilingPerch::Run()
 	// stopped: once off the ceiling, hand the vehicle over while still flying the catch, trying the next mode while
 	// one is refused, and leave when one has taken (or at the deadline)
 	if (_exit_pending) {
-		const bool off_the_ceiling = (_phase == ceiling_perch_status_s::PHASE_CATCH)
+		const bool off_the_ceiling = ((_phase == ceiling_perch_status_s::PHASE_CATCH) && !_attachment.attached())
 					     || (_phase == ceiling_perch_status_s::PHASE_LAND);
 
 		if (!active() || (now > _exit_deadline)) {
 			if (active()) {
-				stop(off_the_ceiling ? "module stopped" : "module stopped before the release was done", now);
+				stop(off_the_ceiling ? "module stopped" : "module stopped before the vehicle was clear of the ceiling", now);
 			}
 
 			ScheduleClear();
@@ -468,7 +468,7 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_release_attempts = 0;
 		_catch_held_count = 0;
 		_release_retry_at = NAN;
-		_manual_control_at_start = !_manual_control_lost && _manual_control_setpoint.valid;
+		_manual_control_seen = false;
 		_handover = false;
 		_handover_requested = false;
 		_handover_time = NAN;
@@ -610,16 +610,37 @@ void CeilingPerch::step(const hrt_abstime now)
 
 	// out of offboard: handed over to the pilot as asked, or the pilot or a failsafe took over
 	if ((_phase != ceiling_perch_status_s::PHASE_ENGAGE) && (_phase != ceiling_perch_status_s::PHASE_LAND) && !inOffboard()) {
-		if (_handover_requested && (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL)) {
+		const uint8_t nav_state = _vehicle_status.nav_state;
+
+		if (_handover_requested && (nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL)) {
 			PX4_INFO("handed over to the pilot in Position mode");
 			enter(ceiling_perch_status_s::PHASE_DONE, now);
 
 		} else if (_exit_pending) {
-			PX4_INFO("module stopped: handed over (navigation state %d)", _vehicle_status.nav_state);
+			PX4_INFO("module stopped: handed over (navigation state %d)", nav_state);
 			enter(ceiling_perch_status_s::PHASE_DONE, now);
 
+		} else if ((_phase == ceiling_perch_status_s::PHASE_CATCH) && !_attachment.attached()) {
+			// Clear of the ceiling PX4 acts as in any flight (on the ceiling the commander leaves a manual control
+			// loss and the sticks to this module): its failsafe lands, or the pilot has the vehicle.
+			if (nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_LAND) {
+				PX4_INFO("clear of the ceiling: PX4 is landing%s", _vehicle_status.failsafe ? " (failsafe)" : "");
+				_land_requested = true;
+				_land_mode_seen = true;
+				enter(ceiling_perch_status_s::PHASE_LAND, now);
+
+			} else if (nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL) {
+				PX4_INFO("clear of the ceiling: the pilot took over in Position mode");
+				enter(ceiling_perch_status_s::PHASE_DONE, now);
+
+			} else {
+				PX4_INFO("clear of the ceiling: PX4 took over (navigation state %d)", nav_state);
+				enter(ceiling_perch_status_s::PHASE_DONE, now);
+			}
+
 		} else {
-			stop("left offboard mode", now);
+			stop(_attachment.attached() ? "left offboard mode on the ceiling, where no other mode can let go" :
+			     "left offboard mode", now);
 		}
 
 		return;
@@ -631,8 +652,13 @@ void CeilingPerch::step(const hrt_abstime now)
 		return;
 	}
 
-	// the pilot: manual control lost (when it was there at the start), or the sticks moved
-	const bool manual_control_lost = _manual_control_at_start && _manual_control_lost;
+	// The pilot: manual control lost, or the sticks moved. A loss counts once manual control has been there on this
+	// perch, as for the commander's failsafe, which is left to this module while the vehicle is attached.
+	if (!_manual_control_lost && _manual_control_setpoint.valid) {
+		_manual_control_seen = true;
+	}
+
+	const bool manual_control_lost = _manual_control_seen && _manual_control_lost;
 	const bool takeover = !manual_control_lost
 			      && _stick_takeover.update(time, _manual_control_setpoint.valid && !_manual_control_lost,
 					      _manual_control_setpoint.roll, _manual_control_setpoint.pitch,
@@ -916,6 +942,10 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 {
 	_z_contact = _vehicle_local_position.z;
 	_contact_time = perchTime(now);
+	_attachment.contact();
+	// a hand-over asked for before this contact is void: the catch after the next release asks again
+	_handover_requested = false;
+	_handover_time = NAN;
 
 	// the hover thrust the perch's thrusts are fractions of: the steady climb's (not one that ended pushing against
 	// something), else the estimator's
@@ -1214,6 +1244,10 @@ void CeilingPerch::stepCatch(float t, const hrt_abstime now)
 		publishPosition(_x_hold, _y_hold, _z_catch, now);
 	}
 
+	// attached until the upward sensor reads the ceiling clear above the vehicle again
+	_attachment.update(perchTime(now), _sensor_new, gapValid(), _gap, _vehicle_local_position.v_z_valid,
+			   _vehicle_local_position.vz);
+
 	// Still on the ceiling, sealed, where position control cannot let go: the upward sensor reads the top touching,
 	// or (a sensor that cannot read at contact) the vehicle is held up above the catch on too little thrust to
 	// hover. Let go as from a perch.
@@ -1242,7 +1276,11 @@ void CeilingPerch::stepCatch(float t, const hrt_abstime now)
 		return;
 	}
 
-	if (t > (_handover ? HANDOVER_CATCH_TIME : CATCH_TIME)) {
+	// To the pilot only once seen clear: Position mode could not let go of a vehicle still on the ceiling. Never
+	// seen clear (no upward reading), as late as the landing, when the check above has had its time.
+	const float catch_time = (_handover && !_attachment.attached()) ? HANDOVER_CATCH_TIME : CATCH_TIME;
+
+	if (t > catch_time) {
 		if (!_handover) {
 			enter(ceiling_perch_status_s::PHASE_LAND, now);
 
@@ -1359,6 +1397,12 @@ void CeilingPerch::enter(Phase phase, const hrt_abstime now)
 
 	} else if (phase == ceiling_perch_status_s::PHASE_CATCH) {
 		_catch_held.reset();
+	}
+
+	// a new perch, or the vehicle given to another mode, or over: not this module's to let go
+	if ((phase == ceiling_perch_status_s::PHASE_ENGAGE) || (phase == ceiling_perch_status_s::PHASE_LAND)
+	    || (phase == ceiling_perch_status_s::PHASE_DONE)) {
+		_attachment.reset();
 	}
 }
 
@@ -1538,6 +1582,7 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 	ceiling_perch_status_s status{};
 	status.timestamp_sample = _sensor_timestamp;
 	status.phase = _phase;
+	status.attached = _attachment.attached();
 	status.gap = _gap;
 	status.gap_last_valid = _contact_detector.lastValidGap();
 	status.sensor_quality = _sensor_quality;
@@ -1706,14 +1751,15 @@ instead. A gap above PERCH_TOPUP_GAP, or the rotors slowing PERCH_SEAL_DROP
 below the held speed, tops the thrust up until it seals again.
 
 After PERCH_HOLD_T, on 'release', at the battery reserve, when the pilot moves a
-stick past half travel or manual control is lost (if it was there at the start),
-or on 'ceiling_perch stop', it lets go at PERCH_REL_FRAC. The release is
+stick past half travel or manual control is lost (if it has been there on this
+perch), or on 'ceiling_perch stop', it lets go at PERCH_REL_FRAC. The release is
 confirmed by the gap opening or the vehicle moving down; if not, the thrust
 steps down to 0.3 of hover, and if it still holds the vehicle holds on and tries
 again after 5 s. It never brakes while attached. The brake arrests the fall on
 the vertical speed and measures the hover thrust once clear; then it holds
 PERCH_CATCH_GAP below the ceiling and lands (descending itself if the land mode
-is refused), or after a stick takeover hands over in Position mode.
+is refused), or after a stick takeover hands over in Position mode once the
+upward sensor reads the ceiling above the vehicle again.
 
 For perching flights set COM_RCL_EXCEPT bit 2 (offboard), so manual control loss
 is left to this module, and MAN_OVERRIDE_SPD to -1, so the sticks are: no other

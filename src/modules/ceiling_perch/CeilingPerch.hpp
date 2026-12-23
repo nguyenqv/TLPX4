@@ -234,7 +234,7 @@ private:
 	uint8_t _nav_state_at_start{0};   ///< mode before the perch, restored if it stops on the ground
 	bool _release_requested{false};   ///< 'release' or 'abort' while perched
 	uint8_t _release_reason{ceiling_perch_status_s::RELEASE_NONE};
-	bool _manual_control_at_start{false}; ///< manual control was there at the start: its loss lands the vehicle
+	bool _manual_control_seen{false}; ///< manual control has been there on this perch: its loss lands the vehicle
 	bool _handover{false};            ///< hand over to Position mode after the catch (the pilot took over)
 	bool _handover_requested{false};
 	float _handover_time{NAN};        ///< [s] phase time of the Position mode request
@@ -291,6 +291,7 @@ private:
 	ceiling_perch::PerchHold _perch_hold{};
 	ceiling_perch::Release _release{};
 	ceiling_perch::Brake _brake{};
+	ceiling_perch::Attachment _attachment{};
 
 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
 

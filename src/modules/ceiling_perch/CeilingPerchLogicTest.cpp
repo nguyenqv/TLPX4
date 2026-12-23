@@ -1289,3 +1289,145 @@ TEST(CeilingPerchLogic, StickTakeover)
 
 	EXPECT_FALSE(takeover);
 }
+
+// The catch for the attachment, for a while: the upward sensor reads `gap` every `period` (NaN: no valid reading),
+// at the times that are multiples of the period, and the vehicle moves down at `down_speed`.
+static void catchFor(Attachment &attachment, float &t, float duration, float period, float gap, float down_speed,
+		     bool speed_valid = true)
+{
+	const long cycles = std::lround(duration / DT);
+	const long every = std::lround(period / DT);
+
+	for (long i = 0; i < cycles; i++) {
+		const bool reading_new = (std::lround(t / DT) % every) == 0;
+		attachment.update(t, reading_new, std::isfinite(gap), gap, speed_valid, down_speed);
+		t += DT;
+	}
+}
+
+TEST(CeilingPerchLogic, AttachmentFromContactUntilReset)
+{
+	Attachment attachment;
+	EXPECT_FALSE(attachment.attached());
+
+	// before any contact the catch (after a stopped climb) changes nothing
+	float t = 0.f;
+	catchFor(attachment, t, 1.f, 0.04f, 0.3f, 0.f);
+	EXPECT_FALSE(attachment.attached());
+
+	attachment.contact();
+	EXPECT_TRUE(attachment.attached());
+
+	// given to another mode, or a new perch
+	attachment.reset();
+	EXPECT_FALSE(attachment.attached());
+}
+
+TEST(CeilingPerchLogic, AttachmentClearOnReadingsOverTime)
+{
+	// the catch reads the ceiling 0.3 m above at 25 Hz: clear on a reading 0.2 s after the first, not before
+	Attachment attachment;
+	attachment.contact();
+	float t = 10.f;
+	catchFor(attachment, t, 0.19f, 0.04f, 0.3f, 0.1f);
+	EXPECT_TRUE(attachment.attached());
+	catchFor(attachment, t, 0.06f, 0.04f, 0.3f, 0.1f);
+	EXPECT_FALSE(attachment.attached());
+
+	// and stays clear whatever is read afterwards: only a contact attaches again
+	catchFor(attachment, t, 1.f, 0.04f, 0.001f, 0.f);
+	EXPECT_FALSE(attachment.attached());
+	attachment.contact();
+	EXPECT_TRUE(attachment.attached());
+
+	// a slow sensor (4 Hz): its third reading, half a second after the first
+	t = 20.f;
+	catchFor(attachment, t, 0.5f, 0.25f, 0.3f, 0.f);
+	EXPECT_TRUE(attachment.attached());
+	catchFor(attachment, t, 0.01f, 0.25f, 0.3f, 0.f);
+	EXPECT_FALSE(attachment.attached());
+}
+
+TEST(CeilingPerchLogic, AttachmentNotClearOnReadingsGoneQuiet)
+{
+	// one reading of a clear gap, then the sensor says no more (the last reading stays valid a while): no evidence
+	Attachment attachment;
+	attachment.contact();
+	float t = 0.f;
+	attachment.update(t, true, true, 0.3f, true, 0.f);
+
+	for (t = DT; t < 0.3f; t += DT) {
+		attachment.update(t, false, true, 0.3f, true, 0.f);
+	}
+
+	EXPECT_TRUE(attachment.attached());
+
+	// three readings in 40 ms from a fast sensor, then no more: they do not span the time, and no reading ends it
+	Attachment fast;
+	fast.contact();
+
+	for (int i = 0; i < 30; i++) {
+		fast.update(i * DT, (i == 0) || (i == 2) || (i == 4), true, 0.3f, true, 0.f);
+	}
+
+	EXPECT_TRUE(fast.attached());
+
+	// the sensor back: clear on its next reading, which is 0.2 s after the first
+	fast.update(0.3f, true, true, 0.3f, true, 0.f);
+	EXPECT_FALSE(fast.attached());
+}
+
+TEST(CeilingPerchLogic, AttachmentNotClearCloseOrBlind)
+{
+	// within the ceiling's pull, or no reading (a blind or silent sensor, as on the ceiling): never clear
+	Attachment close;
+	close.contact();
+	float t = 0.f;
+	catchFor(close, t, 5.f, 0.04f, 0.07f, 0.f);
+	EXPECT_TRUE(close.attached());
+
+	Attachment blind;
+	blind.contact();
+	t = 0.f;
+	catchFor(blind, t, 5.f, 0.04f, NAN, 0.3f);
+	EXPECT_TRUE(blind.attached());
+
+	// a reading back within the pull starts the evidence again
+	Attachment dipping;
+	dipping.contact();
+	t = 0.f;
+	catchFor(dipping, t, 0.16f, 0.04f, 0.3f, 0.f);
+	catchFor(dipping, t, 0.04f, 0.04f, 0.05f, 0.f);
+	catchFor(dipping, t, 0.19f, 0.04f, 0.3f, 0.f);
+	EXPECT_TRUE(dipping.attached());
+	catchFor(dipping, t, 0.06f, 0.04f, 0.3f, 0.f);
+	EXPECT_FALSE(dipping.attached());
+}
+
+TEST(CeilingPerchLogic, AttachmentNotClearRisingToTheCeiling)
+{
+	// 0.12 m below but rising at 0.2 m/s (a brake that overshot): half a second on it is back on the ceiling
+	Attachment attachment;
+	attachment.contact();
+	float t = 0.f;
+	catchFor(attachment, t, 1.f, 0.04f, 0.12f, -0.2f);
+	EXPECT_TRUE(attachment.attached());
+
+	// the rise stopped: clear
+	catchFor(attachment, t, 0.25f, 0.04f, 0.12f, 0.f);
+	EXPECT_FALSE(attachment.attached());
+
+	// rising far below the ceiling (up to the catch height) is clear
+	Attachment far;
+	far.contact();
+	t = 0.f;
+	catchFor(far, t, 0.25f, 0.04f, 0.6f, -0.3f);
+	EXPECT_FALSE(far.attached());
+
+	// no vertical speed estimate: the readings alone
+	Attachment unknown;
+	unknown.contact();
+	t = 0.f;
+	catchFor(unknown, t, 0.25f, 0.04f, 0.12f, -0.2f, false);
+	EXPECT_FALSE(unknown.attached());
+}

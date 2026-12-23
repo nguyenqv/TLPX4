@@ -126,7 +126,7 @@ parameters:
         long: Position held below the ceiling, as the upward distance sensor measures it, before landing.
       type: float
       default: 0.45
-      min: 0.1
+      min: 0.15
       max: 3.0
       decimal: 2
       increment: 0.05

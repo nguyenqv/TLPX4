@@ -20,6 +20,8 @@ uint8 PHASE_CATCH = 8 # Holding PERCH_CATCH_GAP below the ceiling
 uint8 PHASE_LAND = 9 # Landing
 uint8 PHASE_DONE = 10 # Finished or stopped
 
+bool attached # On the ceiling, or not yet seen clear of it after a release: from contact until the catch has read the ceiling above the vehicle again. No other flight mode can let go
+
 float32 gap # [m] [@invalid NaN] Gap between the top of the vehicle and the ceiling, from the upward distance sensor
 float32 gap_last_valid # [m] [@invalid NaN] Last valid gap
 uint8 sensor_quality # [%] Signal quality of the upward distance sensor (0: invalid)

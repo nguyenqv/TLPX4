@@ -37,9 +37,10 @@
  * The parts of the ceiling perch that do not touch uORB: the gap between the
  * vehicle's top and a flat ceiling from an upward distance reading, the checks
  * on the way up, the contact and detachment detectors, the hold on the ceiling
- * (rotor speed loop, top-ups, seal monitor, holding-speed probe), the release
- * and the brake. Thrusts are fractions of the hover thrust, rotor speeds
- * fractions of the mean measured in the climb.
+ * (rotor speed loop, top-ups, seal monitor, holding-speed probe), the release,
+ * the brake, and whether the vehicle is attached to the ceiling. Thrusts are
+ * fractions of the hover thrust, rotor speeds fractions of the mean measured in
+ * the climb.
  */
 
 #pragma once
@@ -1304,6 +1305,99 @@ private:
 	float _thrust_sum{0.f};
 	float _force_sum{0.f};
 	int _samples{0};
+};
+
+/**
+ * Whether the vehicle is on the ceiling, or not yet seen clear of it.
+ *
+ * Attached from contact. Neither the release nor the brake shows the vehicle
+ * clear: a brake that overshoots seals it on again. The catch after them does,
+ * when the upward sensor reads the ceiling a clear gap above the vehicle again:
+ * in new readings spanning a time, with the gap still clear a look-ahead later
+ * at the speed the vehicle rises. A reading at or under the gap, or none,
+ * starts the evidence again, and it is a new reading that ends it. The height estimate is no evidence: called clear
+ * wrongly, a sealed vehicle is given to flight modes that cannot let go, while
+ * called clear late it is only this module that flies it a little longer.
+ */
+class Attachment
+{
+public:
+	struct Config {
+		float clear_gap{0.08f};  ///< [m] off the ceiling and out of its pull
+		float clear_time{0.2f};  ///< [s] the readings must span
+		int clear_readings{3};   ///< new readings it takes
+		float look_ahead{0.5f};  ///< [s] the gap must still be clear after, at the vehicle's upward speed
+	};
+
+	Attachment() = default;
+	explicit Attachment(const Config &config) : _config(config) {}
+
+	/** Not attached: a perch starts, or the vehicle is given to another mode. */
+	void reset()
+	{
+		_attached = false;
+		restart();
+	}
+
+	/** Contact: attached until the catch has seen the vehicle clear. */
+	void contact()
+	{
+		_attached = true;
+		restart();
+	}
+
+	/**
+	 * The catch, after the release and the brake.
+	 *
+	 * @param time [s] monotonic time
+	 * @param reading_new whether an upward reading arrived since the last call, valid or not
+	 * @param gap_valid whether the latest reading is a valid gap
+	 * @param gap [m]
+	 * @param down_speed_valid whether the vertical speed estimate is valid
+	 * @param down_speed [m/s] vertical speed estimate, positive down
+	 */
+	void update(float time, bool reading_new, bool gap_valid, float gap, bool down_speed_valid, float down_speed)
+	{
+		if (!_attached) {
+			return;
+		}
+
+		const float rise = (down_speed_valid && (down_speed < 0.f)) ? -down_speed : 0.f;
+
+		if (!gap_valid || !(gap - rise * _config.look_ahead > _config.clear_gap)) {
+			restart();
+			return;
+		}
+
+		// only on a new reading: the last one stays valid for a while after a sensor has gone quiet
+		if (!reading_new) {
+			return;
+		}
+
+		if (_readings == 0) {
+			_since = time;
+		}
+
+		_readings++;
+
+		if ((_readings >= _config.clear_readings) && (time - _since >= _config.clear_time)) {
+			_attached = false;
+		}
+	}
+
+	bool attached() const { return _attached; }
+
+private:
+	void restart()
+	{
+		_readings = 0;
+		_since = NAN;
+	}
+
+	Config _config{};
+	bool _attached{false};
+	int _readings{0};
+	float _since{NAN};
 };
 
 } // namespace ceiling_perch
