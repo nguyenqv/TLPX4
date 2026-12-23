@@ -854,16 +854,29 @@ void FlyAe3Bridge::update_setpoint_output(hrt_abstime now)
 	// and offers it back, and it is this bridge's setpoints arriving again
 	// that make it stop (the two overlap for a cycle or two, both holding
 	// the vehicle still, so that no cycle goes without).
+	const hrt_abstime timeout = static_cast<hrt_abstime>(_param_command_timeout.get() * 1e6f);
+	const hrt_abstime grace = static_cast<hrt_abstime>(_param_zero_grace.get() * 1e6f);
+	const hrt_abstime age = _last_valid_command > 0 ? now - _last_valid_command : UINT64_MAX;
+
 	if (_perch_active && !_perch_hand_back) {
 		if (_publishing) {
 			++_perch_yields;
 		}
 
 		_publishing = false;
-		_have_command = false;
-		_last_valid_command = 0;
-		_validator.reset_sequence();
 		_limiter.reset();
+
+		// The AE3's commands go on being checked, sequence included: its
+		// PerchRequested flag is read from them, and a replayed frame
+		// must not let go of the ceiling. A link that has gone quiet
+		// starts afresh, as it does below. None of them is flown: at the
+		// hand-back only one within the command timeout is.
+		if (age > timeout + grace) {
+			_have_command = false;
+			_last_valid_command = 0;
+			_validator.reset_sequence();
+		}
+
 		return;
 	}
 
@@ -887,9 +900,6 @@ void FlyAe3Bridge::update_setpoint_output(hrt_abstime now)
 		return;
 	}
 
-	const hrt_abstime timeout = static_cast<hrt_abstime>(_param_command_timeout.get() * 1e6f);
-	const hrt_abstime grace = static_cast<hrt_abstime>(_param_zero_grace.get() * 1e6f);
-	const hrt_abstime age = _last_valid_command > 0 ? now - _last_valid_command : UINT64_MAX;
 	const float dt = _last_setpoint_publish > 0 ? (now - _last_setpoint_publish) * 1e-6f : 0.02f;
 
 	if (_have_command && age <= timeout) {
