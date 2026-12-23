@@ -61,6 +61,18 @@ enum FcFlags : uint32_t {
 	FcFailsafe = 1u << 7,
 	FcNavEnable = 1u << 8,
 	FcAbortRequest = 1u << 9,
+	// A ceiling perch (PX4's ceiling_perch module) is flying: the AE3's
+	// commands are validated but not flown until it is over.
+	FcPerchActive = 1u << 10,
+	// The vehicle is on the ceiling, or not yet read clear of it.
+	FcPerchAttached = 1u << 11,
+	// The perch asked for with PerchRequested did not start: AE3_PERCH_EN
+	// is off, or ceiling_perch's start checks refused it. Held until the
+	// AE3 clears PerchRequested.
+	FcPerchRefused = 1u << 12,
+	// The perch is over and ceiling_perch holds the vehicle for the AE3:
+	// the next valid command is flown. With none for 3 s, it lands.
+	FcPerchHandBack = 1u << 13,
 };
 
 enum CommandFlags : uint16_t {
@@ -105,6 +117,15 @@ enum CommandFlags : uint16_t {
 	// only with ReverseAllowed; a rear reading, when there is one, is
 	// judged as always and a near one still stops the reverse.
 	RetraceActive = 1u << 14,
+	// The AE3 wants the vehicle perched on the ceiling above it. A level:
+	// held set for as long as it should stay there, cleared to let go.
+	// The bridge passes it to ceiling_perch only under AE3_PERCH_EN, and
+	// only from a hover: a command asking for no motion, flown in Offboard
+	// by the bridge, the vehicle still. The AE3 keeps sending valid hover
+	// commands through the perch; they are flown again when the perch
+	// hands the vehicle back (FcPerchHandBack). Without AE3_PERCH_EN the
+	// flag asks for nothing and FcPerchRefused answers it.
+	PerchRequested = 1u << 15,
 };
 
 #pragma pack(push, 1)

@@ -8,3 +8,5 @@ px4_add_module(
     MODULE_CONFIG
         module.yaml
 )
+
+px4_add_unit_gtest(SRC perch_request_test.cpp)

@@ -264,6 +264,12 @@ parameters:
             this every such back-out is refused here and PX4 drops Offboard. A
             rear reading, when there is one, is judged as always and a near one
             still stops the reverse. Both switches are required by design.
+      AE3_PERCH_EN:
+        type: boolean
+        default: false
+        description:
+          short: Allow the AE3 to start a ceiling perch
+          long: When true and the AE3 sets the perch-request flag in a hover command, the bridge asks ceiling_perch for a perch, stops its own setpoints while it flies, and flies the AE3's commands again once ceiling_perch offers the vehicle back. Clearing the flag lets go. Only used when ceiling_perch is running.
       AE3_POS_EN:
         type: boolean
         default: false

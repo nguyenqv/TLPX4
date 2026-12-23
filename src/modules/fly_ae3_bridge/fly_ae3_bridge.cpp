@@ -14,6 +14,7 @@
 #include "ae3_protocol.hpp"
 #include "command_validator.hpp"
 #include "frame_transform.hpp"
+#include "perch_request.hpp"
 #include "safety_limiter.hpp"
 
 #include <px4_platform_common/log.h>
@@ -29,6 +30,7 @@
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionInterval.hpp>
 #include <uORB/SubscriptionMultiArray.hpp>
+#include <uORB/topics/ceiling_perch_command.h>
 #include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/distance_sensor.h>
 #include <uORB/topics/offboard_control_mode.h>
@@ -51,6 +53,10 @@
 
 namespace
 {
+// A vehicle slower than this, each way, holds still enough for the AE3 to
+// ask for a ceiling perch from where it is.
+constexpr float kPerchStillSpeedMps = 0.2f;
+
 // POSIX permits EAGAIN and EWOULDBLOCK to be the same value, and on Linux they
 // are. PX4 builds with -Wlogical-op -Werror, which rejects the conventional
 // `errno == EAGAIN || errno == EWOULDBLOCK` as a redundant comparison. Keep
@@ -108,6 +114,7 @@ private:
 	void process_frame(const ae3nav::DecodedFrame &frame, hrt_abstime now);
 	void send_fc_state(hrt_abstime now);
 	void update_setpoint_output(hrt_abstime now);
+	void update_perch_request(hrt_abstime now);
 	void update_attitude_cache(hrt_abstime now);
 	bool publish_velocity(const ae3nav::ControlCommandPayload &command, hrt_abstime now);
 
@@ -120,6 +127,7 @@ private:
 	uORB::SubscriptionMultiArray<distance_sensor_s> _distance_sensor_subs{ORB_ID::distance_sensor};
 	uORB::Publication<trajectory_setpoint_s> _trajectory_setpoint_pub{ORB_ID(trajectory_setpoint)};
 	uORB::Publication<offboard_control_mode_s> _offboard_mode_pub{ORB_ID(offboard_control_mode)};
+	uORB::Publication<ceiling_perch_command_s> _ceiling_perch_command_pub{ORB_ID(ceiling_perch_command)};
 
 	vehicle_attitude_s _attitude{};
 	vehicle_local_position_s _local_position{};
@@ -128,6 +136,16 @@ private:
 	ceiling_perch_status_s _ceiling_perch_status{};
 	// Times the bridge stood down for a ceiling perch; see update_setpoint_output().
 	uint32_t _perch_yields{0};
+	// ceiling_perch's status, when fresh; see update_subscriptions().
+	bool _perch_active{false};	// it is flying a perch
+	bool _perch_attached{false};	// the vehicle is on the ceiling
+	bool _perch_hand_back{false};	// it holds the vehicle for the source that asked for the perch
+	bool _perch_releasable{false};	// on its way up or on the ceiling
+	// The AE3's PerchRequested flag; see update_perch_request().
+	ae3nav::PerchRequest _perch_request{};
+	bool _command_new{false};	// a valid command arrived in this loop iteration
+	uint32_t _perch_asked{0};
+	uint32_t _perch_releases{0};
 	float _down_range_m{0.f};
 	hrt_abstime _down_range_timestamp{0};
 
@@ -196,6 +214,7 @@ private:
 		(ParamFloat<px4::params::AE3_VERT_STOP>) _param_vertical_stop,
 		(ParamFloat<px4::params::AE3_VERT_SLOW>) _param_vertical_slow,
 		(ParamInt<px4::params::AE3_SEQ_MAX_GAP>) _param_seq_max_gap,
+		(ParamBool<px4::params::AE3_PERCH_EN>) _param_perch_enable,
 		(ParamBool<px4::params::AE3_POS_EN>) _param_position_enable,
 		(ParamFloat<px4::params::AE3_POS_MAX_D>) _param_position_max_distance,
 		(ParamFloat<px4::params::AE3_ECHO_MAX>) _param_echo_max,
@@ -454,6 +473,7 @@ void FlyAe3Bridge::process_frame(const ae3nav::DecodedFrame &frame, hrt_abstime 
 
 			_latest_command = command;
 			_have_command = true;
+			_command_new = true;
 			_last_valid_command = now;
 		}
 
@@ -545,6 +565,22 @@ void FlyAe3Bridge::update_subscriptions(hrt_abstime now)
 	(void)_vehicle_status_sub.update(&_vehicle_status);
 	(void)_land_detected_sub.update(&_land_detected);
 	(void)_ceiling_perch_status_sub.update(&_ceiling_perch_status);
+
+	// ceiling_perch publishes every 10 ms from a perch's first phase to its
+	// last, and once more when it is done: a status older than 1 s is a
+	// module that is gone. The status can be newer than now, which is read
+	// before it: compared this way round, the unsigned difference does not
+	// wrap and call a live perch stale.
+	const uint8_t phase = _ceiling_perch_status.phase;
+	_perch_active = _ceiling_perch_status.timestamp > 0 && now < _ceiling_perch_status.timestamp + 1_s
+			&& phase != ceiling_perch_status_s::PHASE_IDLE && phase != ceiling_perch_status_s::PHASE_DONE;
+	_perch_attached = _perch_active && _ceiling_perch_status.attached;
+	_perch_hand_back = _perch_active && _ceiling_perch_status.hand_back;
+	_perch_releasable = _perch_active && (phase == ceiling_perch_status_s::PHASE_ENGAGE
+					      || phase == ceiling_perch_status_s::PHASE_TAKEOFF
+					      || phase == ceiling_perch_status_s::PHASE_CLIMB
+					      || phase == ceiling_perch_status_s::PHASE_CREEP
+					      || phase == ceiling_perch_status_s::PHASE_PERCHED);
 
 	for (auto &subscription : _distance_sensor_subs) {
 		distance_sensor_s distance{};
@@ -663,6 +699,22 @@ void FlyAe3Bridge::send_fc_state(hrt_abstime now)
 
 	if (_param_abort.get()) {
 		flags |= ae3nav::FcAbortRequest;
+	}
+
+	if (_perch_active) {
+		flags |= ae3nav::FcPerchActive;
+	}
+
+	if (_perch_attached) {
+		flags |= ae3nav::FcPerchAttached;
+	}
+
+	if (_perch_request.refused()) {
+		flags |= ae3nav::FcPerchRefused;
+	}
+
+	if (_perch_hand_back) {
+		flags |= ae3nav::FcPerchHandBack;
 	}
 
 	state.status_flags = flags;
@@ -797,17 +849,12 @@ void FlyAe3Bridge::update_setpoint_output(hrt_abstime now)
 	// setpoints hold the vehicle on the ceiling. A second source on
 	// trajectory_setpoint and offboard_control_mode would switch the
 	// controllers under it, so the bridge stands down, heartbeat included,
-	// from the perch's first phase to its last. A status older than 1 s is
-	// a module that is gone. The status can be newer than now, which is read
-	// before the status is: compared this way round, the unsigned difference
-	// does not wrap and call a live perch stale.
-	const bool perching = (
-				      _ceiling_perch_status.timestamp > 0 && now < _ceiling_perch_status.timestamp + 1_s
-				      && _ceiling_perch_status.phase != ceiling_perch_status_s::PHASE_IDLE
-				      && _ceiling_perch_status.phase != ceiling_perch_status_s::PHASE_DONE
-			      );
-
-	if (perching) {
+	// from the perch's first phase to its last. The one exception is the
+	// end of a perch the AE3 asked for: ceiling_perch holds the vehicle
+	// and offers it back, and it is this bridge's setpoints arriving again
+	// that make it stop (the two overlap for a cycle or two, both holding
+	// the vehicle still, so that no cycle goes without).
+	if (_perch_active && !_perch_hand_back) {
 		if (_publishing) {
 			++_perch_yields;
 		}
@@ -870,6 +917,52 @@ void FlyAe3Bridge::update_setpoint_output(hrt_abstime now)
 	}
 }
 
+void FlyAe3Bridge::update_perch_request(hrt_abstime now)
+{
+	// The AE3 asking for a ceiling perch from its hover, and for the
+	// release (PerchRequested; see perch_request.hpp). The bridge keeps
+	// publishing until ceiling_perch reports the perch flying, so a perch
+	// that is refused costs the AE3 nothing: it is still flying.
+	const ae3nav::ControlCommandPayload &command = _latest_command;
+	const float speed_xy = sqrtf(_local_position.vx * _local_position.vx + _local_position.vy * _local_position.vy);
+	ae3nav::PerchRequest::Input in{};
+	in.now_us = now;
+	in.enabled = _param_enable.get() && _param_perch_enable.get();
+	in.command_new = _command_new;
+	in.requested = command.command_flags & ae3nav::PerchRequested;
+	in.hover = std::fabs(command.vx_body_m_s) < 1e-4f && std::fabs(command.vy_body_m_s) < 1e-4f
+		   && std::fabs(command.vz_body_m_s) < 1e-4f && std::fabs(command.yaw_rate_rad_s) < 1e-4f;
+	in.flying = _publishing
+		    && _vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED
+		    && _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_OFFBOARD
+		    && !_land_detected.landed
+		    && _local_position.v_xy_valid && _local_position.v_z_valid
+		    && speed_xy < kPerchStillSpeedMps && std::fabs(_local_position.vz) < kPerchStillSpeedMps;
+	in.perch_active = _perch_active;
+	in.perch_releasable = _perch_releasable;
+
+	const ae3nav::PerchRequest::Ask ask = _perch_request.update(in);
+
+	if (ask == ae3nav::PerchRequest::Ask::None) {
+		return;
+	}
+
+	ceiling_perch_command_s perch_command{};
+	perch_command.timestamp = hrt_absolute_time();
+
+	if (ask == ae3nav::PerchRequest::Ask::Perch) {
+		perch_command.command = ceiling_perch_command_s::COMMAND_PERCH;
+		perch_command.hand_back = true;
+		++_perch_asked;
+
+	} else {
+		perch_command.command = ceiling_perch_command_s::COMMAND_RELEASE;
+		++_perch_releases;
+	}
+
+	_ceiling_perch_command_pub.publish(perch_command);
+}
+
 void FlyAe3Bridge::run()
 {
 	PX4_INFO("fly_ae3_bridge v2.0.0 started; no arm/mode/actuator authority");
@@ -889,10 +982,12 @@ void FlyAe3Bridge::run()
 			open_transport();
 		}
 
+		_command_new = false;
 		read_transport(loop_start);
 		update_attitude_cache(loop_start);
 		send_fc_state(loop_start);
 		update_setpoint_output(loop_start);
+		update_perch_request(loop_start);
 
 		const hrt_abstime elapsed = hrt_absolute_time() - loop_start;
 
@@ -949,6 +1044,10 @@ int FlyAe3Bridge::print_status()
 	PX4_INFO("setpoints: published=%" PRIu32 " withheld_outside_offboard=%" PRIu32
 		 " stood_down_for_perch=%" PRIu32,
 		 _setpoints_published, _setpoints_withheld, _perch_yields);
+	PX4_INFO("perch_en=%d perch: asked=%" PRIu32 " released=%" PRIu32 " refused=%d flying=%d hand_back=%d",
+		 static_cast<int>(_param_perch_enable.get()), _perch_asked, _perch_releases,
+		 static_cast<int>(_perch_request.refused()), static_cast<int>(_perch_request.flying()),
+		 static_cast<int>(_perch_hand_back));
 	// A trail refused for want of AE3_TRAIL_EN presents as a climbing
 	// `semantic` count and nothing else, which cost three flights and a
 	// wrong diagnosis. Print the switch next to the counter that moves.
@@ -970,6 +1069,13 @@ transforms body-FRD velocity to local NED, and publishes velocity Offboard
 setpoints (position-setpoint COMMIT only when both AE3_POS_EN and the AE3-side
 option are enabled). Native PX4 estimator, controller, commander, arming, and failsafe
 tasks are not replaced.
+
+While ceiling_perch flies a perch the bridge publishes nothing. Under
+AE3_PERCH_EN the AE3 can ask for one itself: a hover command with the
+perch-request flag makes the bridge ask ceiling_perch, which flies the perch
+from that hover and offers the vehicle back after it; clearing the flag lets
+go. FC_STATE tells the AE3 whether the perch is flying, attached, refused, or
+handing the vehicle back.
 )DESCR_STR");
 	PRINT_MODULE_USAGE_NAME("fly_ae3_bridge", "external");
 	PRINT_MODULE_USAGE_COMMAND("start");
