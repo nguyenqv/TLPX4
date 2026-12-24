@@ -278,3 +278,38 @@ TEST(PerchRequest, ClearedAndThePerchNeverStarted)
 	EXPECT_FALSE(request.refused());
 	EXPECT_EQ(request.update(hovering(1620000)), Ask::Perch);
 }
+
+TEST(GroundWish, PassedOnWhenSetAfterTheStart)
+{
+	ae3nav::GroundWish wish;
+	EXPECT_FALSE(wish.update(true, false));
+	EXPECT_TRUE(wish.update(true, true));
+	EXPECT_TRUE(wish.update(true, true));
+	EXPECT_FALSE(wish.update(true, false));
+	EXPECT_TRUE(wish.update(true, true));
+}
+
+TEST(GroundWish, LeftSetFromAnEarlierFlightAsksNothing)
+{
+	// AE3_PERCH_REQ still 1 when the bridge starts: nothing until it has been cleared and set again
+	ae3nav::GroundWish wish;
+
+	for (int i = 0; i < 100; i++) {
+		EXPECT_FALSE(wish.update(true, true));
+		EXPECT_TRUE(wish.stale(true));
+	}
+
+	EXPECT_FALSE(wish.update(true, false));
+	EXPECT_FALSE(wish.stale(false));
+	EXPECT_TRUE(wish.update(true, true));
+	EXPECT_FALSE(wish.stale(true));
+}
+
+TEST(GroundWish, NothingWithoutTheOptIn)
+{
+	// without AE3_PERCH_EN the wish is not passed on; cleared meanwhile, it counts once the opt-in is there
+	ae3nav::GroundWish wish;
+	EXPECT_FALSE(wish.update(false, false));
+	EXPECT_FALSE(wish.update(false, true));
+	EXPECT_TRUE(wish.update(true, true));
+}

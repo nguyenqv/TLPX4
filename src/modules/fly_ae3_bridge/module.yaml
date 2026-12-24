@@ -270,6 +270,12 @@ parameters:
         description:
           short: Allow the AE3 to start a ceiling perch
           long: When true and the AE3 sets the perch-request flag in a hover command, the bridge asks ceiling_perch for a perch, stops its own setpoints while it flies, and flies the AE3's commands again once ceiling_perch offers the vehicle back. Clearing the flag lets go. Only used when ceiling_perch is running.
+      AE3_PERCH_REQ:
+        type: boolean
+        default: false
+        description:
+          short: Ask the AE3 for a ceiling perch
+          long: The command from the ground. Set while the AE3 holds the vehicle in a hover under a ceiling, the AE3 asks for the perch; cleared, it lets go and has the vehicle back. Needs AE3_PERCH_EN. A value still set when the bridge starts asks nothing until it has been cleared once.
       AE3_POS_EN:
         type: boolean
         default: false

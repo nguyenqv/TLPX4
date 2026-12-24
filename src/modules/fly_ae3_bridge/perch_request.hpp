@@ -153,4 +153,35 @@ private:
 	uint64_t _released_at{0};
 };
 
+// The ground's wish for a perch, AE3_PERCH_REQ, as it is passed on to the AE3
+// (FcPerchWanted).
+//
+// The parameter is stored. Left set after a flight, it would have the AE3
+// ask for a perch in its first hover of the next one, with nobody having
+// asked. So a value that was set when the bridge started is passed on only
+// after it has been seen cleared once.
+class GroundWish
+{
+public:
+	/**
+	 * @param enabled AE3_PERCH_EN
+	 * @param requested AE3_PERCH_REQ
+	 * @return whether the AE3 is told the ground wants a perch
+	 */
+	bool update(bool enabled, bool requested)
+	{
+		if (!requested) {
+			_seen_clear = true;
+		}
+
+		return enabled && requested && _seen_clear;
+	}
+
+	/** Set from before the start, and not cleared since: it asks nothing. */
+	bool stale(bool requested) const { return requested && !_seen_clear; }
+
+private:
+	bool _seen_clear{false};
+};
+
 } // namespace ae3nav

@@ -73,6 +73,10 @@ enum FcFlags : uint32_t {
 	// The perch is over and ceiling_perch holds the vehicle for the AE3:
 	// the next valid command is flown. With none for 3 s, it lands.
 	FcPerchHandBack = 1u << 13,
+	// The ground wants the vehicle on the ceiling (AE3_PERCH_REQ, with
+	// AE3_PERCH_EN): the AE3 is to ask for a perch from its hover with
+	// PerchRequested, and to clear that when this clears. A level.
+	FcPerchWanted = 1u << 14,
 };
 
 enum CommandFlags : uint16_t {

@@ -143,6 +143,7 @@ private:
 	bool _perch_releasable{false};	// on its way up or on the ceiling
 	// The AE3's PerchRequested flag; see update_perch_request().
 	ae3nav::PerchRequest _perch_request{};
+	ae3nav::GroundWish _ground_wish{};	// AE3_PERCH_REQ, as passed on to the AE3
 	bool _command_new{false};	// a valid command arrived in this loop iteration
 	uint32_t _perch_asked{0};
 	uint32_t _perch_releases{0};
@@ -215,6 +216,7 @@ private:
 		(ParamFloat<px4::params::AE3_VERT_SLOW>) _param_vertical_slow,
 		(ParamInt<px4::params::AE3_SEQ_MAX_GAP>) _param_seq_max_gap,
 		(ParamBool<px4::params::AE3_PERCH_EN>) _param_perch_enable,
+		(ParamBool<px4::params::AE3_PERCH_REQ>) _param_perch_request,
 		(ParamBool<px4::params::AE3_POS_EN>) _param_position_enable,
 		(ParamFloat<px4::params::AE3_POS_MAX_D>) _param_position_max_distance,
 		(ParamFloat<px4::params::AE3_ECHO_MAX>) _param_echo_max,
@@ -717,6 +719,11 @@ void FlyAe3Bridge::send_fc_state(hrt_abstime now)
 		flags |= ae3nav::FcPerchHandBack;
 	}
 
+	// the ground's command for a perch: the AE3 asks for it from its hover, and lets go when this clears
+	if (_ground_wish.update(_param_perch_enable.get(), _param_perch_request.get())) {
+		flags |= ae3nav::FcPerchWanted;
+	}
+
 	state.status_flags = flags;
 	uint8_t encoded[ae3nav::kMaxEncodedFrame] {};
 	size_t encoded_length = 0;
@@ -978,6 +985,10 @@ void FlyAe3Bridge::run()
 	PX4_INFO("fly_ae3_bridge v2.0.0 started; no arm/mode/actuator authority");
 	_last_open_attempt = 0;
 
+	if (_param_perch_request.get()) {
+		PX4_WARN("AE3_PERCH_REQ is set from before this start: it asks for no perch until cleared and set again");
+	}
+
 	while (!should_exit()) {
 		const hrt_abstime loop_start = hrt_absolute_time();
 		update_subscriptions(loop_start);
@@ -1058,6 +1069,9 @@ int FlyAe3Bridge::print_status()
 		 static_cast<int>(_param_perch_enable.get()), _perch_asked, _perch_releases,
 		 static_cast<int>(_perch_request.refused()), static_cast<int>(_perch_request.flying()),
 		 static_cast<int>(_perch_hand_back));
+	PX4_INFO("perch_req=%d%s", static_cast<int>(_param_perch_request.get()),
+		 _ground_wish.stale(_param_perch_request.get()) ?
+		 " (set from before this start: clear it and set it again to ask for a perch)" : "");
 	// A trail refused for want of AE3_TRAIL_EN presents as a climbing
 	// `semantic` count and nothing else, which cost three flights and a
 	// wrong diagnosis. Print the switch next to the counter that moves.
