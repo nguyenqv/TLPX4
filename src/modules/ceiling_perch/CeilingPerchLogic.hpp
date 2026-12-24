@@ -232,12 +232,18 @@ public:
 		float still_speed{0.05f}; ///< [m/s] climb speed under which the vehicle is not climbing (and a command above it is a climb)
 		float thrust{1.2f};       ///< [hover fractions] thrust above which it is pushing
 		float time{0.5f};         ///< [s]
+		float pending_time{0.1f}; ///< [s] before the stall counts as pending (a sample or two could be a gust)
 	};
 
 	StallDetector() = default;
 	explicit StallDetector(const Config &config) : _config(config) {}
 
-	void reset() { _stalled.reset(); }
+	void reset()
+	{
+		_stalled.reset();
+		_pending_since.reset();
+		_pending = false;
+	}
 
 	/**
 	 * @param time [s] monotonic time
@@ -250,12 +256,18 @@ public:
 	{
 		const bool stalled = (commanded_climb > _config.still_speed) && std::isfinite(climb_speed)
 				     && (std::fabs(climb_speed) < _config.still_speed) && std::isfinite(thrust) && (thrust > _config.thrust);
+		_pending = _pending_since.update(time, stalled, _config.pending_time);
 		return _stalled.update(time, stalled, _config.time);
 	}
+
+	/** Not climbing on a high thrust for pending_time, the stall's time not yet run: perhaps against the ceiling. */
+	bool pending() const { return _pending; }
 
 private:
 	Config _config{};
 	Persistence _stalled{};
+	Persistence _pending_since{};
+	bool _pending{false};
 };
 
 /**
@@ -373,7 +385,7 @@ public:
 			_quiet_since = time;
 		}
 
-		const bool near = std::isfinite(_last_valid_gap) && (_last_valid_gap < _config.near_gap);
+		const bool near = this->near();
 
 		if (near && (std::fabs(climb_speed) < _config.still_speed)) {
 			if (!std::isfinite(_still_since)) {
@@ -395,6 +407,12 @@ public:
 	}
 
 	float lastValidGap() const { return _last_valid_gap; }
+
+	/**
+	 * Within near_gap of the ceiling at the last valid reading: the suction can pull the vehicle on, and seal it,
+	 * before contact is called.
+	 */
+	bool near() const { return std::isfinite(_last_valid_gap) && (_last_valid_gap < _config.near_gap); }
 
 private:
 	Config _config{};

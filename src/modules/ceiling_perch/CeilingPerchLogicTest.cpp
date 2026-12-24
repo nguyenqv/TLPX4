@@ -1197,6 +1197,126 @@ TEST(CeilingPerchLogic, SpeedBiasStartsAgainWithoutReadings)
 	EXPECT_FALSE(bias.valid());
 }
 
+TEST(CeilingPerchLogic, NearTheCeilingBeforeContactIsCalled)
+{
+	// creep up from 0.3 m to the ceiling: near from the last 0.03 m on, well before the contact call
+	ContactDetector detector;
+	float gap = 0.3f;
+	float t_near = NAN;
+	float t_touch = NAN;
+	float t_contact = NAN;
+	float gap_near = NAN;
+
+	for (float t = 0.f; t < 10.f; t += DT) {
+		const bool touching = gap <= 0.f;
+
+		if (touching && !std::isfinite(t_touch)) {
+			t_touch = t;
+		}
+
+		const bool contact = detector.update(t, true, gap, touching ? 0.f : CREEP);
+
+		if (detector.near() && !std::isfinite(t_near)) {
+			t_near = t;
+			gap_near = gap;
+		}
+
+		if (contact) {
+			t_contact = t;
+			break;
+		}
+
+		gap = std::fmax(gap - CREEP * DT, 0.f);
+	}
+
+	ASSERT_TRUE(std::isfinite(t_near));
+	ASSERT_TRUE(std::isfinite(t_contact));
+	EXPECT_NEAR(gap_near, 0.03f, 2.f * CREEP * DT);
+	// near before the top touches, and so through all of the time contact takes to be called
+	EXPECT_LT(t_near, t_touch);
+	EXPECT_GT(t_contact - t_touch, 0.09f);
+	EXPECT_TRUE(detector.near());
+
+	// not near at the start of a creep, nor after a reset
+	detector.reset();
+	EXPECT_FALSE(detector.near());
+	detector.update(0.f, true, 0.1f, CREEP);
+	EXPECT_FALSE(detector.near());
+
+	// a sensor blind over the last 0.04 m loses the ceiling that far out: near from 0.07 m
+	detector.reset();
+	detector.setBlindGap(0.04f);
+	detector.update(0.f, true, 0.075f, CREEP);
+	EXPECT_FALSE(detector.near());
+	detector.update(DT, true, 0.065f, CREEP);
+	EXPECT_TRUE(detector.near());
+	// the readings stop there: still near
+	detector.update(2.f * DT, false, NAN, CREEP);
+	EXPECT_TRUE(detector.near());
+	// read farther again (the vehicle sank): no longer
+	detector.update(3.f * DT, true, 0.12f, -CREEP);
+	EXPECT_FALSE(detector.near());
+}
+
+TEST(CeilingPerchLogic, StallPendingBeforeItIsCalled)
+{
+	StallDetector stall;
+	float t = 0.f;
+
+	// climbing: nothing pending
+	for (; t < 1.f; t += DT) {
+		EXPECT_FALSE(stall.update(t, 0.35f, 0.35f, 1.05f));
+		EXPECT_FALSE(stall.pending());
+	}
+
+	// stopped on a high thrust: pending after 0.1 s (not on a sample or two), called 0.5 s after the stop
+	const float stop = t;
+	bool stalled = false;
+	float pending_at = NAN;
+
+	for (; !stalled && (t < 5.f); t += DT) {
+		stalled = stall.update(t, 0.35f, 0.f, 1.3f);
+
+		if (stall.pending() && !std::isfinite(pending_at)) {
+			pending_at = t;
+		}
+
+		EXPECT_EQ(stall.pending(), std::isfinite(pending_at));
+	}
+
+	EXPECT_NEAR(pending_at - stop, 0.1f, 2.f * DT);
+	EXPECT_NEAR(t - stop, 0.5f, 2.f * DT);
+
+	// a single sample of it in a climb: not pending
+	stall.reset();
+	stall.update(t, 0.35f, 0.3f, 1.05f);
+	stall.update(t + DT, 0.35f, 0.f, 1.3f);
+	EXPECT_FALSE(stall.pending());
+	stall.update(t + 2.f * DT, 0.35f, 0.3f, 1.05f);
+	EXPECT_FALSE(stall.pending());
+	t += 3.f * DT;
+
+	for (int i = 0; i < 30; i++, t += DT) {
+		stall.update(t, 0.35f, 0.f, 1.3f);
+	}
+
+	ASSERT_TRUE(stall.pending());
+
+	// climbing again: no longer
+	stall.update(t, 0.35f, 0.3f, 1.05f);
+	EXPECT_FALSE(stall.pending());
+	t += DT;
+
+	// and not after a reset
+	for (int i = 0; i < 30; i++, t += DT) {
+		stall.update(t, 0.35f, 0.f, 1.3f);
+	}
+
+	ASSERT_TRUE(stall.pending());
+	stall.reset();
+	EXPECT_FALSE(stall.pending());
+}
+
 TEST(CeilingPerchLogic, StallWhenPushingWithoutClimbing)
 {
 	StallDetector stall;

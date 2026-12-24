@@ -20,7 +20,7 @@ uint8 PHASE_CATCH = 8 # Holding PERCH_CATCH_GAP below the ceiling
 uint8 PHASE_LAND = 9 # Landing
 uint8 PHASE_DONE = 10 # Finished or stopped
 
-bool attached # On the ceiling, or not yet seen clear of it after a release: from contact until the catch has read the ceiling above the vehicle again. No other flight mode can let go
+bool attached # On the ceiling, about to be (the last of the creep, or not climbing on a high thrust), or not yet seen clear of it after a release, when the catch has read the ceiling above the vehicle again. No other flight mode can let go
 bool hand_back # The catch is over, and the vehicle is held for the offboard source that asked for this perch to take back; it lands if the source does not
 
 float32 gap # [m] [@invalid NaN] Gap between the top of the vehicle and the ceiling, from the upward distance sensor
@@ -63,3 +63,4 @@ uint8 RELEASE_STALL = 8 # Held by something the upward sensor did not see: no cl
 uint8 RELEASE_SPEED_CHECK = 9 # The vertical speed estimate disagreed with a distance sensor
 uint8 RELEASE_NO_CEILING = 10 # No ceiling found, or no contact, in time
 uint8 RELEASE_STOP = 11 # The module was stopped
+uint8 RELEASE_MODE_CHANGE = 12 # Another flight mode was asked for on the ceiling

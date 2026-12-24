@@ -133,13 +133,14 @@ private:
 	float measuredClimbSpeed() const;
 	void contact(const hrt_abstime now, bool climb_steady);
 	void stepPerched(float time, bool manual_control_lost, bool takeover, const hrt_abstime now);
-	void startRelease(uint8_t reason, const hrt_abstime now);
+	void startRelease(uint8_t reason, const hrt_abstime now, bool at_rest = true);
 	void stepRelease(float t, float time, const hrt_abstime now);
 	void startBrake(const hrt_abstime now);
 	void stepBrake(float t, const hrt_abstime now);
 	void stepCatch(float t, const hrt_abstime now);
 	void stepLand(float t, const hrt_abstime now);
 	void abortClimb(uint8_t reason, const hrt_abstime now);
+	void endApproach(uint8_t reason, const hrt_abstime now);
 	void enter(Phase phase, const hrt_abstime now);
 	void stop(const char *reason, const hrt_abstime now);
 	void leaveOffboard(const hrt_abstime now);
@@ -156,6 +157,8 @@ private:
 
 	bool active() const;
 	bool inOffboard() const { return _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_OFFBOARD; }
+	bool nearCeiling() const;
+	bool modeAskedFor() const;
 	bool armed() const { return _vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED; }
 	float phaseTime(const hrt_abstime now) const { return 1e-6f * static_cast<float>(now - _phase_start); }
 	float perchTime(const hrt_abstime now) const { return 1e-6f * static_cast<float>(now - _perch_start); }
@@ -237,6 +240,7 @@ private:
 	uint8_t _nav_state_at_start{0};   ///< mode before the perch, restored if it stops on the ground
 	bool _release_requested{false};   ///< 'release' or 'abort' while perched
 	uint8_t _release_reason{ceiling_perch_status_s::RELEASE_NONE};
+	uint8_t _approach_end_reason{ceiling_perch_status_s::RELEASE_NONE}; ///< why an approach was ended on the ceiling: it stays a reason to let go
 	bool _manual_control_seen{false}; ///< manual control has been there on this perch: its loss lands the vehicle
 	bool _hand_back{false};           ///< asked for by an offboard source, which gets the vehicle back after the catch
 	bool _handover{false};            ///< hand over to Position mode after the catch (the pilot took over)
@@ -287,6 +291,7 @@ private:
 	float _hover_thrust{NAN};         ///< hover thrust measured in the brake
 	uint8_t _release_attempts{0};
 	float _release_retry_at{NAN};     ///< [s] perch time before which no release is begun (after one that held)
+	float _mode_wait_time{NAN};       ///< [s] catch time at which the catch ended with a mode waiting in the commander
 
 	ceiling_perch::ContactDetector _contact_detector{};
 	ceiling_perch::StallDetector _stall_detector{};
