@@ -259,7 +259,9 @@ param set-default NAV_DLL_ACT 0
 #
 # The AE3 can start a perch itself, from its hover, and has the vehicle
 # back in Offboard after the catch: AE3_PERCH_EN 1 (off by default), and
-# PERCH_HOLD_T -1 for the AE3 to say when to let go.
+# PERCH_HOLD_T -1 for it to be told when to let go. The command comes from
+# the ground: AE3_PERCH_REQ 1 with the vehicle hovering under a ceiling,
+# 0 to let go (the AE3's config.ENABLE_PERCH has to be on as well).
 
 # ---- telemetry and logging ----
 # The ESP8266 talks at 921600; rate 0 gives MAVLink half the line, about
