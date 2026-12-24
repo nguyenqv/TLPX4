@@ -34,6 +34,7 @@
 #pragma once
 
 /*   Helper classes  */
+#include "CeilingPerchAttached.hpp"
 #include "failsafe/failsafe.h"
 #include "failure_detector/FailureDetector.hpp"
 #include "HealthAndArmingChecks/HealthAndArmingChecks.hpp"
@@ -286,7 +287,9 @@ private:
 	bool _ceiling_perch_attached{false}; ///< ceiling_perch has the vehicle on a ceiling, in offboard mode
 #if defined(CONFIG_MODULES_CEILING_PERCH)
 	bool _ceiling_perch_status_attached {false}; ///< the latest ceiling_perch_status.attached
+	bool _ceiling_perch_status_letting_go {false}; ///< the latest ceiling_perch_status.phase is the release, brake or catch
 	hrt_abstime _ceiling_perch_status_timestamp{0};
+	ceiling_perch_attached::ModeWait _ceiling_perch_mode_wait {}; ///< a mode asked for on a ceiling
 #endif // CONFIG_MODULES_CEILING_PERCH
 
 	bool _open_drone_id_system_lost{true};

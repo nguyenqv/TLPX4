@@ -43,7 +43,6 @@
 /* commander module headers */
 #include "Arming/ArmAuthorization/ArmAuthorization.h"
 #include "calibration_routines.h"
-#include "CeilingPerchAttached.hpp"
 #include "commander_helper.h"
 #include "esc_calibration.h"
 #define DEFINE_GET_PX4_CUSTOM_MODE
@@ -2420,6 +2419,9 @@ void Commander::ceilingPerchStatusUpdate()
 
 	if (_ceiling_perch_status_sub.update(&ceiling_perch_status)) {
 		_ceiling_perch_status_attached = ceiling_perch_status.attached;
+		_ceiling_perch_status_letting_go = (ceiling_perch_status.phase == ceiling_perch_status_s::PHASE_RELEASE)
+						   || (ceiling_perch_status.phase == ceiling_perch_status_s::PHASE_BRAKE)
+						   || (ceiling_perch_status.phase == ceiling_perch_status_s::PHASE_CATCH);
 		_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
 	}
 
@@ -2633,6 +2635,33 @@ bool Commander::handleModeIntentionAndFailsafe()
 			false);
 	_vehicle_status.nav_state =
 		_mode_management.getNavStateReplacementIfValid(FailsafeBase::modeFromAction(_failsafe.selectedAction(), _user_mode_intention.get()));
+
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+	{
+		// A mode asked for while ceiling_perch has the vehicle on a ceiling waits until it has let go: the mode could
+		// not (see CeilingPerchAttached.hpp). nav_state_user_intention, above, is what tells ceiling_perch.
+		const bool waited = _ceiling_perch_mode_wait.waiting();
+		const bool had_given_up = _ceiling_perch_mode_wait.gaveUp();
+		_vehicle_status.nav_state = _ceiling_perch_mode_wait.update(_ceiling_perch_attached,
+					    _ceiling_perch_status_letting_go, _failsafe.selectedAction() > FailsafeBase::Action::Warn,
+					    _vehicle_status.nav_state, hrt_absolute_time());
+
+		if (_ceiling_perch_mode_wait.gaveUp() && !had_given_up) {
+			mavlink_log_critical(&_mavlink_log_pub, "Ceiling perch did not let go: taking the mode asked for\t");
+			events::send(events::ID("commander_ceiling_perch_mode_wait_over"), {events::Log::Critical, events::LogInternal::Warning},
+				     "Ceiling perch did not let go: taking the mode asked for");
+
+		} else if (_ceiling_perch_mode_wait.waiting() && !waited) {
+			// the wish goes out now, not with the next periodic status: ceiling_perch reads it there, and the
+			// navigation state, which would have sent it out, has not changed
+			_status_changed = true;
+			mavlink_log_info(&_mavlink_log_pub, "On a ceiling: the mode waits for the release\t");
+			events::send(events::ID("commander_ceiling_perch_mode_wait"), events::Log::Info,
+				     "On a ceiling: the mode waits for the release");
+		}
+	}
+#endif // CONFIG_MODULES_CEILING_PERCH
+
 	_vehicle_status.executor_in_charge = _mode_management.modeExecutorInCharge(); // Set this in sync with nav_state
 	_vehicle_status.nav_state_display = _mode_management.getNavStateDisplay(_vehicle_status.nav_state);
 

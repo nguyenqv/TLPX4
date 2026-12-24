@@ -125,7 +125,7 @@ public:
 		bool vtol_in_transition_mode{false};
 		bool mission_finished{false};
 		bool fw_mission_takeoff{false}; ///< fixed-wing vehicle is flying the takeoff item of a mission
-		bool ceiling_perch_attached{false}; ///< ceiling_perch has the vehicle on a ceiling, where no other mode can let go
+		bool ceiling_perch_attached{false}; ///< ceiling_perch has the vehicle on a ceiling, in offboard mode, where no other mode can let go
 	};
 
 	FailsafeBase(ModuleParams *parent);

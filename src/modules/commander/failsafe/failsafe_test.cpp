@@ -1719,15 +1719,21 @@ TEST_F(CeilingPerchFailsafeTest, ManualControlLossBeforeContactIsNotUndone)
 	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
 }
 
-TEST_F(CeilingPerchFailsafeTest, AttachedOnlyCountsInOffboard)
+TEST_F(CeilingPerchFailsafeTest, LeftToCeilingPerchWhileAnotherModeWaits)
 {
-	// attached reported while the pilot flies another mode (it should not be): the failsafe as ever
-	_state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_AUTO_LAND;
+	// Position mode asked for on the ceiling: the commander keeps the vehicle in offboard mode until ceiling_perch
+	// has let go, and a manual control loss in that time is still left to it
 	Failsafe failsafe(nullptr);
 	arm(failsafe);
 
 	_state.ceiling_perch_attached = true;
+	_state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_POSCTL;
 	_flags.manual_control_signal_lost = true;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::None);
+	EXPECT_FALSE(failsafe.inFailsafe());
+
+	// clear: the mode is taken, and the failsafe acts
+	_state.ceiling_perch_attached = false;
 	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
 	EXPECT_TRUE(failsafe.inFailsafe());
 }

@@ -609,9 +609,9 @@ void Failsafe::checkStateAndMode(const hrt_abstime &time_us, const State &state,
 	}
 
 	// On a ceiling no mode but ceiling_perch's own release lets go, so the loss is left to it: it lets go, and the
-	// failsafe below acts once it reports the vehicle clear, if manual control is still lost then.
-	const bool rc_loss_left_to_ceiling_perch = state.ceiling_perch_attached
-			&& (state.user_intended_mode == vehicle_status_s::NAVIGATION_STATE_OFFBOARD);
+	// failsafe below acts once it reports the vehicle clear, if manual control is still lost then. The vehicle
+	// is in offboard mode then, whatever mode the user has asked for: that one waits for the release too.
+	const bool rc_loss_left_to_ceiling_perch = state.ceiling_perch_attached;
 
 	const bool rc_loss_ignored = isFailsafeIgnored(state.user_intended_mode, _param_com_rcl_except.get())
 				     || ignore_any_link_loss_vtol_takeoff_fixedwing || _manual_control_lost_at_arming

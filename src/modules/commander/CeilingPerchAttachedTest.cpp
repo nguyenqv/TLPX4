@@ -78,3 +78,114 @@ TEST(CeilingPerchAttached, OnlyArmedInOffboard)
 		EXPECT_EQ(ceiling_perch_attached::inOffboard(true, 10_s, 10_s + 10_ms, true, nav_state), nav_state == OFFBOARD);
 	}
 }
+
+static constexpr uint8_t POSCTL = vehicle_status_s::NAVIGATION_STATE_POSCTL;
+static constexpr uint8_t LAND = vehicle_status_s::NAVIGATION_STATE_AUTO_LAND;
+using ceiling_perch_attached::MODE_WAIT_IDLE_MAX;
+using ceiling_perch_attached::MODE_WAIT_MAX;
+
+TEST(CeilingPerchAttached, ModeWaitsWhileAttached)
+{
+	ceiling_perch_attached::ModeWait wait;
+
+	// perching in offboard mode: nothing to wait for
+	EXPECT_EQ(wait.update(true, false, false, OFFBOARD, 10_s), OFFBOARD);
+	EXPECT_FALSE(wait.waiting());
+
+	// Position mode asked for on the ceiling: offboard mode stays while ceiling_perch lets go
+	for (hrt_abstime t = 10_s + 10_ms; t < 11_s; t += 10_ms) {
+		EXPECT_EQ(wait.update(true, true, false, POSCTL, t), OFFBOARD);
+		EXPECT_TRUE(wait.waiting());
+		EXPECT_FALSE(wait.gaveUp());
+	}
+
+	// reported clear: the mode is taken, and the wait is over
+	EXPECT_EQ(wait.update(false, true, false, POSCTL, 11_s), POSCTL);
+	EXPECT_FALSE(wait.waiting());
+	EXPECT_FALSE(wait.gaveUp());
+}
+
+TEST(CeilingPerchAttached, ModeNotAttachedIsTakenAtOnce)
+{
+	// in the climb, in the catch once clear, or without ceiling_perch at all
+	ceiling_perch_attached::ModeWait wait;
+
+	for (uint8_t nav_state = 0; nav_state < vehicle_status_s::NAVIGATION_STATE_MAX; nav_state++) {
+		EXPECT_EQ(wait.update(false, false, false, nav_state, 10_s), nav_state);
+		EXPECT_FALSE(wait.waiting());
+	}
+}
+
+TEST(CeilingPerchAttached, FailsafeModeDoesNotWait)
+{
+	// a failsafe's landing on the ceiling is taken as before, also while a mode the user asked for waits
+	ceiling_perch_attached::ModeWait wait;
+	EXPECT_EQ(wait.update(true, false, true, LAND, 10_s), LAND);
+	EXPECT_FALSE(wait.waiting());
+
+	EXPECT_EQ(wait.update(true, false, false, POSCTL, 10_s + 10_ms), OFFBOARD);
+	EXPECT_EQ(wait.update(true, false, true, LAND, 10_s + 20_ms), LAND);
+	EXPECT_FALSE(wait.waiting());
+}
+
+TEST(CeilingPerchAttached, ModeWaitRunsOutOnAnIdleCeilingPerch)
+{
+	// ceiling_perch goes on reporting the vehicle attached and does not let go
+	ceiling_perch_attached::ModeWait wait;
+	const hrt_abstime start = 10_s;
+	EXPECT_EQ(wait.update(true, false, false, POSCTL, start), OFFBOARD);
+	EXPECT_EQ(wait.update(true, false, false, POSCTL, start + MODE_WAIT_IDLE_MAX - 10_ms), OFFBOARD);
+	EXPECT_FALSE(wait.gaveUp());
+
+	EXPECT_EQ(wait.update(true, false, false, POSCTL, start + MODE_WAIT_IDLE_MAX), POSCTL);
+	EXPECT_TRUE(wait.gaveUp());
+
+	// in the mode now, so no longer attached in offboard mode: over
+	EXPECT_EQ(wait.update(false, false, false, POSCTL, start + MODE_WAIT_IDLE_MAX + 10_ms), POSCTL);
+	EXPECT_FALSE(wait.gaveUp());
+	EXPECT_FALSE(wait.waiting());
+}
+
+TEST(CeilingPerchAttached, ModeWaitDoesNotRunOutInARelease)
+{
+	// A release that does not let go (0.7 s), back on the ceiling for the 5 s before the next, which does: the mode
+	// is not taken in the middle of that second release, 5.7 s to 6.7 s after it was asked for.
+	ceiling_perch_attached::ModeWait wait;
+	const hrt_abstime start = 10_s;
+
+	for (hrt_abstime t = start; t < start + 7_s; t += 10_ms) {
+		const hrt_abstime since = t - start;
+		const bool letting_go = (since < 700_ms) || (since >= 5700_ms);
+		EXPECT_EQ(wait.update(true, letting_go, false, POSCTL, t), OFFBOARD) << since;
+	}
+
+	EXPECT_EQ(wait.update(false, true, false, POSCTL, start + 7_s), POSCTL);
+	EXPECT_FALSE(wait.gaveUp());
+}
+
+TEST(CeilingPerchAttached, ModeWaitRunsOutInTheEnd)
+{
+	// ceiling_perch letting go without end, the vehicle never reported clear: the mode all the same
+	ceiling_perch_attached::ModeWait wait;
+	const hrt_abstime start = 10_s;
+
+	for (hrt_abstime t = start; t < start + MODE_WAIT_MAX; t += 10_ms) {
+		ASSERT_EQ(wait.update(true, true, false, POSCTL, t), OFFBOARD);
+	}
+
+	EXPECT_EQ(wait.update(true, true, false, POSCTL, start + MODE_WAIT_MAX), POSCTL);
+	EXPECT_TRUE(wait.gaveUp());
+}
+
+TEST(CeilingPerchAttached, ModeWaitStartsAfreshEachTime)
+{
+	// asked for, taken back (offboard mode again), asked for again later: the full wait again
+	ceiling_perch_attached::ModeWait wait;
+	EXPECT_EQ(wait.update(true, false, false, POSCTL, 10_s), OFFBOARD);
+	EXPECT_EQ(wait.update(true, false, false, OFFBOARD, 13_s), OFFBOARD);
+	EXPECT_FALSE(wait.waiting());
+
+	EXPECT_EQ(wait.update(true, false, false, LAND, 15_s), OFFBOARD);
+	EXPECT_EQ(wait.update(true, false, false, LAND, 15_s + MODE_WAIT_IDLE_MAX - 10_ms), OFFBOARD);
+	EXPECT_EQ(wait.update(true, false, false, LAND, 15_s + MODE_WAIT_IDLE_MAX), LAND);
+}
