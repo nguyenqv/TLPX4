@@ -64,3 +64,4 @@ uint8 RELEASE_SPEED_CHECK = 9 # The vertical speed estimate disagreed with a dis
 uint8 RELEASE_NO_CEILING = 10 # No ceiling found, or no contact, in time
 uint8 RELEASE_STOP = 11 # The module was stopped
 uint8 RELEASE_MODE_CHANGE = 12 # Another flight mode was asked for on the ceiling
+uint8 RELEASE_FAILSAFE = 13 # A failsafe waited for the vehicle to be off the ceiling

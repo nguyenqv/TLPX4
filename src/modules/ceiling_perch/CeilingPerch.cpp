@@ -179,6 +179,14 @@ bool CeilingPerch::modeAskedFor() const
 	return inOffboard() && (_vehicle_status.nav_state_user_intention != vehicle_status_s::NAVIGATION_STATE_OFFBOARD);
 }
 
+bool CeilingPerch::failsafeWaiting() const
+{
+	// While the vehicle is reported attached the commander holds back the failsafes that can wait, since none of
+	// their modes could let go, and says here when one would act: it does once this module has let go.
+	return inOffboard()
+	       && (_vehicle_status.failsafe_defer_state == vehicle_status_s::FAILSAFE_DEFER_STATE_WOULD_FAILSAFE);
+}
+
 bool CeilingPerch::hoverThrustPlausible(float thrust)
 {
 	return (thrust > HOVER_THRUST_MIN) && (thrust < HOVER_THRUST_MAX);
@@ -596,6 +604,14 @@ bool CeilingPerch::startChecks(const hrt_abstime now, bool hand_back)
 		return false;
 	}
 
+	// On the ceiling the commander holds failsafes back until this module has let go. One that already stands
+	// (the pilot took over from it, and what caused it is still there) would be waiting from the first moment:
+	// the perch would let go as soon as it got there.
+	if (_vehicle_status.failsafe || _vehicle_status.failsafe_and_user_took_over) {
+		PX4_ERR("a failsafe is active, or one the pilot took over from: not perching");
+		return false;
+	}
+
 	if (hand_back) {
 		// From the hover of the offboard source that asks: it stops its setpoints once this perch reports itself
 		// flying, so no cycle goes without. It must be flying the vehicle, and holding it still.
@@ -790,6 +806,12 @@ void CeilingPerch::step(const hrt_abstime now)
 
 			_handover = true;
 			endApproach(ceiling_perch_status_s::RELEASE_TAKEOVER, now);
+			return;
+		}
+
+		if (failsafeWaiting()) {
+			// held back by the commander on a status that said attached
+			endApproach(ceiling_perch_status_s::RELEASE_FAILSAFE, now);
 			return;
 		}
 
@@ -1178,6 +1200,9 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 	} else if (takeover) {
 		reason = ceiling_perch_status_s::RELEASE_TAKEOVER;
 
+	} else if (failsafeWaiting()) {
+		reason = ceiling_perch_status_s::RELEASE_FAILSAFE;
+
 	} else if (modeAskedFor()) {
 		reason = ceiling_perch_status_s::RELEASE_MODE_CHANGE;
 
@@ -1234,6 +1259,10 @@ void CeilingPerch::startRelease(uint8_t reason, const hrt_abstime now, bool at_r
 
 	case ceiling_perch_status_s::RELEASE_MODE_CHANGE:
 		PX4_WARN("another flight mode asked for: letting go first");
+		break;
+
+	case ceiling_perch_status_s::RELEASE_FAILSAFE:
+		PX4_WARN("a failsafe is waiting: letting go first");
 		break;
 
 	default:
@@ -1418,9 +1447,9 @@ void CeilingPerch::stepCatch(float t, const hrt_abstime now)
 			_attachment.reset();
 		}
 
-		// A mode waits in the commander: it is taken within a cycle or two of this, and the top of step() follows it.
-		// Landing here, or handing over, would ask for another mode over it.
-		if (modeAskedFor()) {
+		// A mode, or a failsafe, waits in the commander: it is taken within a cycle or two of this, and the top of
+		// step() follows it. Landing here, or handing over, would ask for another mode over it.
+		if (modeAskedFor() || failsafeWaiting()) {
 			if (!PX4_ISFINITE(_mode_wait_time)) {
 				_mode_wait_time = t;
 			}
@@ -1956,16 +1985,19 @@ upward sensor reads the ceiling above the vehicle again.
 No other mode can let go of the ceiling. So from the last 0.03 m of the creep
 (the suction can seal the vehicle on before contact is called) until the catch
 has read the ceiling 0.08 m above the vehicle again
-(ceiling_perch_status.attached) the commander leaves a manual control loss and
-the sticks to this module: no manual control loss failsafe and no stick
-override then, with COM_RCL_EXCEPT and MAN_OVERRIDE_SPD as they are for every
-other flight. A flight mode asked for then waits in the commander while this
-module lets go, and is taken once the vehicle is clear (or after 6 s on the
-ceiling with no release going on, 20 s in all). Before and after, PX4 acts as
-in any offboard flight, and this module follows its landing or ends. A failsafe
-other than manual control loss still gives a vehicle on the ceiling to a mode
-that cannot let go; a disarm stops it. Stopped in the air, it asks for Hold,
-else Position mode (with manual control), else Land.
+(ceiling_perch_status.attached) the commander leaves a manual control loss to
+this module: no manual control loss failsafe then, with COM_RCL_EXCEPT and
+MAN_OVERRIDE_SPD as they are for every other flight. A flight mode asked for
+then (PX4's stick override asks for Position mode) waits in the commander
+while this module lets go, and is taken once the vehicle is clear (or after
+6 s on the ceiling with no release going on, 20 s in all). The failsafes
+that can wait do the same, for 20 s at most; those that cannot (geofence,
+wind, flight time, a failure detected) still act on the ceiling, and a perch
+does not start with a failsafe standing. The land detector does not call a
+vehicle on the ceiling landed. Before and after, PX4 acts as in any offboard
+flight, and this module follows its landing or ends. A disarm stops it.
+Stopped in the air, it asks for Hold, else Position mode (with manual
+control), else Land.
 
 An offboard source that flies the vehicle (the AE3 bridge) asks for a perch and
 for the release on ceiling_perch_command. The perch starts from its hover,

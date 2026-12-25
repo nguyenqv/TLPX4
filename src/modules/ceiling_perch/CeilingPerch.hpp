@@ -159,6 +159,7 @@ private:
 	bool inOffboard() const { return _vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_OFFBOARD; }
 	bool nearCeiling() const;
 	bool modeAskedFor() const;
+	bool failsafeWaiting() const;
 	bool armed() const { return _vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED; }
 	float phaseTime(const hrt_abstime now) const { return 1e-6f * static_cast<float>(now - _phase_start); }
 	float perchTime(const hrt_abstime now) const { return 1e-6f * static_cast<float>(now - _perch_start); }
