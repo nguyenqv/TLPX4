@@ -204,11 +204,21 @@ void GZBridge::Run()
 		_gimbal.updateParams();
 	}
 
-	if (!_battery_subscribed && (_battery_discovery_attempts < BATTERY_DISCOVERY_ATTEMPTS)
-	    && (hrt_elapsed_time(&_battery_discovery_last) >= BATTERY_DISCOVERY_INTERVAL)) {
-		_battery_discovery_last = hrt_absolute_time();
-		_battery_discovery_attempts++;
-		_battery_subscribed = subscribeBattery();
+	if (!_battery_subscribed && (_battery_discovery_attempts < BATTERY_DISCOVERY_ATTEMPTS)) {
+		// By the wall clock: the model's topics appear in real time, however fast the simulation runs, and this
+		// module's time is the simulation's.
+		const auto wall_now = std::chrono::steady_clock::now();
+
+		if (wall_now - _battery_discovery_last >= BATTERY_DISCOVERY_INTERVAL) {
+			_battery_discovery_last = wall_now;
+			_battery_discovery_attempts++;
+			_battery_subscribed = subscribeBattery();
+
+			if (!_battery_subscribed && (_battery_discovery_attempts == BATTERY_DISCOVERY_ATTEMPTS)) {
+				PX4_INFO("no battery found in the model %s: battery_status only from battery_simulator (SIM_BAT_DRAIN)",
+					 _model_name.c_str());
+			}
+		}
 	}
 
 	ScheduleDelayed(10_ms);
@@ -427,7 +437,7 @@ bool GZBridge::subscribeBattery()
 			if ((drain_param != PARAM_INVALID) && (param_get(drain_param, &drain) == PX4_OK) && (drain > 0.f)) {
 				PX4_WARN("SIM_BAT_DRAIN is set: battery_simulator reports the battery, the model's (%s) is not used",
 					 topic.c_str());
-				_battery_discovery_attempts = BATTERY_DISCOVERY_ATTEMPTS;
+				_battery_discovery_attempts = BATTERY_DISCOVERY_ATTEMPTS + 1; // said: not looked for again
 				return false;
 			}
 

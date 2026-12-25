@@ -38,6 +38,8 @@
 #include "GZMixingInterfaceWheel.hpp"
 #include "GZGimbal.hpp"
 
+#include <chrono>
+
 #include <mathlib/math/WhiteGaussianNoise.hpp>
 #include <px4_platform_common/atomic.h>
 #include <px4_platform_common/defines.h>
@@ -162,9 +164,9 @@ private:
 	// The battery's topic is looked for from Run(): gz-transport discovery takes a moment, and a model without a
 	// battery is not kept waiting for one at start-up.
 	static constexpr int BATTERY_DISCOVERY_ATTEMPTS = 50;
-	static constexpr hrt_abstime BATTERY_DISCOVERY_INTERVAL = 100_ms;
+	static constexpr std::chrono::milliseconds BATTERY_DISCOVERY_INTERVAL{100};
 	int _battery_discovery_attempts{0};
-	hrt_abstime _battery_discovery_last{0};
+	std::chrono::steady_clock::time_point _battery_discovery_last{};
 	bool _battery_subscribed{false};
 
 	// simulated sensors using the general-purpose driver wrappers
