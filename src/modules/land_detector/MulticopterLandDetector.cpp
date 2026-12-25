@@ -119,6 +119,22 @@ void MulticopterLandDetector::_update_topics()
 		_takeoff_state = takeoff_status.takeoff_state;
 	}
 
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+	// Held on a ceiling by ceiling_perch the vehicle is still, and on a thrust well under hover: what the ground
+	// looks like from here. Only the downward range tells them apart, and it can drop out at the height of a
+	// ceiling. Called landed up there, the vehicle would be disarmed, and fall. ceiling_perch publishes its status
+	// every 10 ms while it flies: one older than half a second comes from a module that has stopped.
+	ceiling_perch_status_s ceiling_perch_status;
+
+	if (_ceiling_perch_status_sub.update(&ceiling_perch_status)) {
+		_ceiling_perch_status_attached = ceiling_perch_status.attached;
+		_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
+	}
+
+	_on_ceiling = _ceiling_perch_status_attached && (_ceiling_perch_status_timestamp != 0)
+		      && (hrt_absolute_time() < _ceiling_perch_status_timestamp + 500_ms);
+#endif // CONFIG_MODULES_CEILING_PERCH
+
 	// Update distance sensor observability
 	if (!_dist_bottom_is_observable) {
 		// we consider the distance to the ground observable if the system is using a range sensor
@@ -273,7 +289,7 @@ bool MulticopterLandDetector::_get_ground_contact_state()
 	// TODO: we need an accelerometer based check for vertical movement for flying without GPS
 	return !_armed ||
 	       (close_to_ground_or_skipped_check && ground_contact
-		&& !_horizontal_movement && !vertical_movement);
+		&& !_horizontal_movement && !vertical_movement && !_on_ceiling);
 }
 
 bool MulticopterLandDetector::_get_maybe_landed_state()
@@ -315,7 +331,7 @@ bool MulticopterLandDetector::_get_maybe_landed_state()
 	const bool vertical_estimate = local_position_updated && vertical_velocity_valid;
 
 	return !_armed ||
-	       (minimum_thrust_now && !_freefall_hysteresis.get_state() && !rotational_movement
+	       (minimum_thrust_now && !_freefall_hysteresis.get_state() && !rotational_movement && !_on_ceiling
 		&& ((vertical_estimate && _ground_contact_hysteresis.get_state())
 		    || (!vertical_estimate && _minimum_thrust_8s_hysteresis.get_state())));
 }

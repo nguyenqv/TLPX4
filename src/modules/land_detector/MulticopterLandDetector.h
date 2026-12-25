@@ -42,6 +42,7 @@
 
 #pragma once
 
+#include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/hover_thrust_estimate.h>
 #include <uORB/topics/trajectory_setpoint.h>
 #include <uORB/topics/vehicle_control_mode.h>
@@ -96,6 +97,13 @@ private:
 
 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
 	uORB::Subscription _takeoff_status_sub{ORB_ID(takeoff_status)};
+
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+	uORB::Subscription _ceiling_perch_status_sub {ORB_ID(ceiling_perch_status)};
+	bool _ceiling_perch_status_attached {false};  ///< the latest ceiling_perch_status.attached
+	hrt_abstime _ceiling_perch_status_timestamp{0};
+#endif // CONFIG_MODULES_CEILING_PERCH
+	bool _on_ceiling {false}; ///< ceiling_perch has the vehicle on a ceiling: still and on a low thrust, but not landed
 
 	float _hover_thrust_estimate{NAN};
 	hrt_abstime _hover_thrust_estimate_last_valid{0};
