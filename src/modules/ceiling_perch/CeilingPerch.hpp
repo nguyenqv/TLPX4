@@ -285,6 +285,7 @@ private:
 	float _z_catch{NAN};
 	bool _catch_from_sensor{false};
 	bool _catch_unplaced_reported{false};
+	bool _catch_unaided_reported{false};
 	ceiling_perch::CatchHeight _catch_height{};
 	ceiling_perch::Persistence _sealed_in_brake{};
 	int _reseals{0};                  ///< times a detached vehicle sealed on again in the brake and perched on

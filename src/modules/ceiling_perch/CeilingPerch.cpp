@@ -1551,6 +1551,7 @@ void CeilingPerch::stepBrake(float t, const hrt_abstime now)
 		_z_catch = math::max(_z_contact, _z_release) + _param_perch_catch_gap.get();
 		_catch_from_sensor = false;
 		_catch_unplaced_reported = false;
+		_catch_unaided_reported = false;
 		_catch_height.reset();
 		enter(ceiling_perch_status_s::PHASE_CATCH, now);
 	}
@@ -1664,7 +1665,19 @@ void CeilingPerch::stepCatch(float t, const hrt_abstime now)
 	// To the pilot, or back to the offboard source, only once seen clear: neither could let go of a vehicle still
 	// on the ceiling. Never seen clear (no upward reading), as late as the landing, when the check above has had
 	// its time.
-	const float catch_time = ((_handover || _hand_back) && !_attachment.attached()) ? HANDOVER_CATCH_TIME : CATCH_TIME;
+	//
+	// With nothing aiding the horizontal velocity (no flow from this height, and the hold by the ceiling over), the
+	// estimate runs on the IMU alone and PX4 calls it invalid a few seconds on: no waiting under the ceiling then.
+	// Down is where flow reads again; and where it does not, PX4's blind landing takes over on the way.
+	const bool unaided = _vehicle_local_position.dead_reckoning;
+
+	if (unaided && !_catch_unaided_reported && !_attachment.attached() && (t > HANDOVER_CATCH_TIME)) {
+		_catch_unaided_reported = true;
+		PX4_WARN("no horizontal aiding in the catch: not waiting under the ceiling");
+	}
+
+	const float catch_time = ((_handover || _hand_back || unaided) && !_attachment.attached()) ? HANDOVER_CATCH_TIME :
+				 CATCH_TIME;
 
 	if (t > catch_time) {
 		// Never seen clear (no upward reading to see it by), but not held up either through all of the catch, by the
