@@ -126,6 +126,7 @@ private:
 	bool subscribeAirPressure(bool required);
 	bool subscribeNavsat(bool required);
 	bool subscribeOpticalFlow(bool required);
+	// one look for the model's battery; true once subscribed
 	bool subscribeBattery();
 
 	void clockCallback(const gz::msgs::Clock &msg);
@@ -156,6 +157,15 @@ private:
 	static constexpr uint32_t BATTERY_SAMPLE_INTERVAL_US = 10_ms;
 	Battery _battery{1, this, BATTERY_SAMPLE_INTERVAL_US, battery_status_s::SOURCE_POWER_MODULE};
 	hrt_abstime _battery_last_update{0};
+	// its callback runs on a gz-transport thread, the parameter update that reaches its BAT1_* on this module's
+	pthread_mutex_t _battery_mutex = PTHREAD_MUTEX_INITIALIZER;
+	// The battery's topic is looked for from Run(): gz-transport discovery takes a moment, and a model without a
+	// battery is not kept waiting for one at start-up.
+	static constexpr int BATTERY_DISCOVERY_ATTEMPTS = 50;
+	static constexpr hrt_abstime BATTERY_DISCOVERY_INTERVAL = 100_ms;
+	int _battery_discovery_attempts{0};
+	hrt_abstime _battery_discovery_last{0};
+	bool _battery_subscribed{false};
 
 	// simulated sensors using the general-purpose driver wrappers
 	static constexpr uint8_t _MAX_GNSS_SENSORS = 2;

@@ -141,8 +141,7 @@ int GZBridge::init()
 		}
 	}
 
-	// optional: only models that carry a battery publish one
-	subscribeBattery();
+	// the model's battery, where it carries one, is looked for from Run()
 
 	// ESC mixing interface
 	if (!_mixing_interface_esc.init(_model_name)) {
@@ -194,12 +193,22 @@ void GZBridge::Run()
 		parameter_update_s pupdate;
 		_parameter_update_sub.copy(&pupdate);
 
+		// the battery's parameters are read by its callback, on another thread
+		pthread_mutex_lock(&_battery_mutex);
 		updateParams();
+		pthread_mutex_unlock(&_battery_mutex);
 
 		_mixing_interface_esc.updateParams();
 		_mixing_interface_servo.updateParams();
 		_mixing_interface_wheel.updateParams();
 		_gimbal.updateParams();
+	}
+
+	if (!_battery_subscribed && (_battery_discovery_attempts < BATTERY_DISCOVERY_ATTEMPTS)
+	    && (hrt_elapsed_time(&_battery_discovery_last) >= BATTERY_DISCOVERY_INTERVAL)) {
+		_battery_discovery_last = hrt_absolute_time();
+		_battery_discovery_attempts++;
+		_battery_subscribed = subscribeBattery();
 	}
 
 	ScheduleDelayed(10_ms);
@@ -401,36 +410,39 @@ std::string GZBridge::lidarLinkName(uint8_t instance)
 bool GZBridge::subscribeBattery()
 {
 	// The LinearBatteryPlugin publishes on /model/<model>/battery/<battery name>/state; the name is the
-	// model's, so look the topic up. Its publisher is advertised when the model is created, and gz-transport
-	// discovery takes a moment.
-	static constexpr int DISCOVERY_ATTEMPTS = 20;
-	static constexpr useconds_t DISCOVERY_INTERVAL_US = 100'000;
+	// model's, so look the topic up.
 	const std::string prefix = "/model/" + _model_name + "/battery/";
 	const std::string suffix = "/state";
+	std::vector<std::string> topics;
+	_node.TopicList(topics);
 
-	for (int attempt = 0; attempt < DISCOVERY_ATTEMPTS; attempt++) {
-		std::vector<std::string> topics;
-		_node.TopicList(topics);
+	for (const std::string &topic : topics) {
+		if ((topic.rfind(prefix, 0) == 0) && (topic.size() > prefix.size() + suffix.size())
+		    && (topic.compare(topic.size() - suffix.size(), suffix.size(), suffix) == 0)) {
 
-		for (const std::string &topic : topics) {
-			if ((topic.rfind(prefix, 0) == 0) && (topic.size() > prefix.size() + suffix.size())
-			    && (topic.compare(topic.size() - suffix.size(), suffix.size(), suffix) == 0)) {
+			// PX4's time-based battery_simulator publishes battery_status too: one battery, not two
+			float drain = 0.f;
+			const param_t drain_param = param_find("SIM_BAT_DRAIN");
 
-				if (!_node.Subscribe(topic, &GZBridge::batteryCallback, this)) {
-					PX4_WARN("failed to subscribe to %s", topic.c_str());
-					return false;
-				}
-
-				PX4_INFO("Subscribed to battery: %s", topic.c_str());
-				return true;
+			if ((drain_param != PARAM_INVALID) && (param_get(drain_param, &drain) == PX4_OK) && (drain > 0.f)) {
+				PX4_WARN("SIM_BAT_DRAIN is set: battery_simulator reports the battery, the model's (%s) is not used",
+					 topic.c_str());
+				_battery_discovery_attempts = BATTERY_DISCOVERY_ATTEMPTS;
+				return false;
 			}
-		}
 
-		px4_usleep(DISCOVERY_INTERVAL_US);
+			if (!_node.Subscribe(topic, &GZBridge::batteryCallback, this)) {
+				PX4_WARN("failed to subscribe to %s", topic.c_str());
+				return false;
+			}
+
+			PX4_INFO("Subscribed to battery: %s", topic.c_str());
+			return true;
+		}
 	}
 
-	// models without a battery: battery_simulator (SIM_BAT_DRAIN) can stand in
-	return true;
+	// not there yet, or a model without a battery: battery_simulator (SIM_BAT_DRAIN) can stand in
+	return false;
 }
 
 void GZBridge::batteryCallback(const gz::msgs::BatteryState &msg)
@@ -445,10 +457,12 @@ void GZBridge::batteryCallback(const gz::msgs::BatteryState &msg)
 	}
 
 	_battery_last_update = timestamp;
+	pthread_mutex_lock(&_battery_mutex);
 	_battery.setConnected(true);
 	_battery.updateVoltage(static_cast<float>(msg.voltage()));
 	_battery.updateCurrent(static_cast<float>(msg.current()));
 	_battery.updateAndPublishBatteryStatus(timestamp);
+	pthread_mutex_unlock(&_battery_mutex);
 }
 
 bool GZBridge::subscribeAirspeed(bool required)
