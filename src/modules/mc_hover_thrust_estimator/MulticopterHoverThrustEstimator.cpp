@@ -173,6 +173,10 @@ void MulticopterHoverThrustEstimator::Run()
 							   _param_mpc_thr_hover.get() - _param_hte_thr_range.get(),
 							   _param_mpc_thr_hover.get() + _param_hte_thr_range.get());
 				_hover_thrust_ekf.setHoverThrust(hover_thrust);
+				// one measurement, taken in a fraction of a second: as uncertain as the estimate at start-up, so
+				// that the flight after it corrects it as fast
+				_hover_thrust_ekf.setHoverThrustStdDev(_param_hte_ht_err_init.get());
+				_hover_thrust_ekf.resetAccelNoise();
 				PX4_INFO("hover thrust %.3f after the ceiling", (double)hover_thrust);
 			}
 
