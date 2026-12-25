@@ -359,13 +359,15 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 
 	if (_battery_status_sub.update(&battery_status) && battery_status.connected) {
 		_battery.reading(battery_status.remaining, battery_status.warning >= battery_status_s::WARNING_CRITICAL);
-		_battery_timestamp = now;
+		// the message's own time: the first one read after this module starts can be as old as the battery is silent
+		_battery_timestamp = battery_status.timestamp;
 		_battery_remaining = battery_status.remaining;
 	}
 
 	// Every cycle, not on a message: a battery that has stopped reporting says nothing, and a perch that is to
 	// come down on the battery (a reserve set, or held until told) takes that for the reserve reached.
-	const float battery_age = (_battery_timestamp == 0) ? INFINITY : 1e-6f * static_cast<float>(now - _battery_timestamp);
+	const float battery_age = (_battery_timestamp == 0) ? INFINITY
+				  : 1e-6f * static_cast<float>(now - math::min(_battery_timestamp, now));
 	const float reserve = _param_perch_bat_res.get();
 	const bool battery_watched = (reserve > 0.f) || (_param_perch_hold_t.get() < 0.f);
 	_battery_fresh = _battery.fresh(battery_age);
