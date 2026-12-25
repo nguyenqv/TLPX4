@@ -53,6 +53,7 @@
 #include <uORB/topics/vehicle_global_position.h>
 #include <uORB/topics/vehicle_gnss.h>
 #include <uORB/topics/vehicle_gnss_heading.h>
+#include <uORB/topics/ceiling_perch_status.h>
 #include <uORB/topics/vehicle_land_detected.h>
 #include <uORB/topics/vehicle_local_position.h>
 #include <uORB/topics/vehicle_magnetometer.h>
@@ -156,6 +157,9 @@ ReplayEkf2::onSubscriptionAdded(Subscription &sub, uint16_t msg_id)
 	} else if (sub.orb_meta == ORB_ID(vehicle_status)) {
 		_vehicle_status_msg_id = msg_id;
 
+	} else if (sub.orb_meta == ORB_ID(ceiling_perch_status)) {
+		_ceiling_perch_status_msg_id = msg_id;
+
 	} else if (sub.orb_meta == ORB_ID(sensor_selection)) {
 		_sensor_selection_msg_id = msg_id;
 
@@ -196,6 +200,7 @@ ReplayEkf2::publishEkf2Topics(sensor_combined_s &sensor_combined, std::ifstream 
 	findTimestampAndPublish(sensor_combined.timestamp, _vehicle_gnss_heading_msg_id, replay_file);
 	findTimestampAndPublish(sensor_combined.timestamp, _vehicle_land_detected_msg_id, replay_file);
 	findTimestampAndPublish(sensor_combined.timestamp, _vehicle_status_msg_id, replay_file);
+	findTimestampAndPublish(sensor_combined.timestamp, _ceiling_perch_status_msg_id, replay_file);
 	findTimestampAndPublish(sensor_combined.timestamp, _sensor_selection_msg_id, replay_file);
 	findTimestampAndPublish(sensor_combined.timestamp, _launch_detection_status_msg_id, replay_file);
 	findTimestampAndPublish(sensor_combined.timestamp, _estimator_fusion_control_msg_id, replay_file);
@@ -253,6 +258,8 @@ ReplayEkf2::publishEkf2Topics(const ekf2_timestamps_s &ekf2_timestamps, std::ifs
 	findTimestampAndPublish(ekf2_timestamps.timestamp, _vehicle_gnss_heading_msg_id, replay_file);
 	findTimestampAndPublish(ekf2_timestamps.timestamp, _vehicle_land_detected_msg_id, replay_file);
 	findTimestampAndPublish(ekf2_timestamps.timestamp, _vehicle_status_msg_id, replay_file);
+	// held on a ceiling the estimator fuses zero horizontal velocity: without it a perch replays as free flight
+	findTimestampAndPublish(ekf2_timestamps.timestamp, _ceiling_perch_status_msg_id, replay_file);
 	findTimestampAndPublish(ekf2_timestamps.timestamp, _sensor_selection_msg_id, replay_file);
 	findTimestampAndPublish(ekf2_timestamps.timestamp, _launch_detection_status_msg_id, replay_file);
 	findTimestampAndPublish(ekf2_timestamps.timestamp, _estimator_fusion_control_msg_id, replay_file);
