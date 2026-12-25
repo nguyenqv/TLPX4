@@ -1719,6 +1719,86 @@ TEST_F(CeilingPerchFailsafeTest, ManualControlLossBeforeContactIsNotUndone)
 	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
 }
 
+TEST_F(CeilingPerchFailsafeTest, OtherFailsafesWaitWhileAttached)
+{
+	// The state machine's own deferral, which the commander turns on while ceiling_perch reports the vehicle
+	// attached (the commander's part is not under test here): a data link loss set to land waits and says so,
+	// which is what ceiling_perch lets go on; it acts when the deferral ends, the vehicle clear.
+	const int32_t nav_dll_act = 3;
+	param_set(param_handle(px4::params::NAV_DLL_ACT), &nav_dll_act);
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_state.ceiling_perch_attached = true;
+	ASSERT_TRUE(failsafe.deferFailsafes(true, 20));
+	_flags.gcs_connection_lost = true;
+
+	for (int i = 0; i < 100; i++) {
+		ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+		ASSERT_TRUE(failsafe.failsafeDeferred());
+		ASSERT_FALSE(failsafe.inFailsafe());
+	}
+
+	_state.ceiling_perch_attached = false;
+	failsafe.deferFailsafes(false, 20);
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::Land);
+	EXPECT_FALSE(failsafe.failsafeDeferred());
+	EXPECT_TRUE(failsafe.inFailsafe());
+
+	param_reset(param_handle(px4::params::NAV_DLL_ACT));
+}
+
+TEST_F(CeilingPerchFailsafeTest, AWaitingFailsafeActsWhenItsTimeHasRun)
+{
+	// ceiling_perch does not let go: the failsafe is not held back for ever. The commander asks for the deferral
+	// again in every cycle, which must neither start the time again nor defer once more after it has run.
+	const int32_t nav_dll_act = 3;
+	param_set(param_handle(px4::params::NAV_DLL_ACT), &nav_dll_act);
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_state.ceiling_perch_attached = true;
+	ASSERT_TRUE(failsafe.deferFailsafes(true, 20));
+	_flags.gcs_connection_lost = true;
+	const hrt_abstime lost_at = _time;
+
+	while (_time < lost_at + 19900_ms) {
+		ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+		// as the commander: every cycle, for as long as the vehicle is attached
+		failsafe.deferFailsafes(true, 20);
+	}
+
+	while (_time < lost_at + 20200_ms) {
+		update(failsafe);
+		failsafe.deferFailsafes(true, 20);
+	}
+
+	EXPECT_EQ(failsafe.selectedAction(), FailsafeBase::Action::Land);
+	EXPECT_TRUE(failsafe.inFailsafe());
+
+	param_reset(param_handle(px4::params::NAV_DLL_ACT));
+}
+
+TEST_F(CeilingPerchFailsafeTest, AModeThatCannotRunFallsBackThoughDeferred)
+{
+	// Position mode asked for on the ceiling (PX4's stick override does) without a horizontal position: the state
+	// machine answers with the fallback to Altitude mode, an action above Warn that deferral does not hold. The
+	// commander must not take it for a failsafe's mode, or a vehicle on the ceiling is in Altitude mode at once
+	// (ceiling_perch_attached::failsafeTakesVehicle).
+	Failsafe failsafe(nullptr);
+	arm(failsafe);
+
+	_state.ceiling_perch_attached = true;
+	ASSERT_TRUE(failsafe.deferFailsafes(true, 20));
+	_flags.local_position_invalid = true;
+	_flags.local_position_invalid_relaxed = true;
+	ASSERT_EQ(update(failsafe), FailsafeBase::Action::None);
+
+	_state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_POSCTL;
+	EXPECT_EQ(update(failsafe), FailsafeBase::Action::FallbackAltCtrl);
+	EXPECT_FALSE(failsafe.failsafeDeferred());
+}
+
 TEST_F(CeilingPerchFailsafeTest, LeftToCeilingPerchWhileAnotherModeWaits)
 {
 	// Position mode asked for on the ceiling: the commander keeps the vehicle in offboard mode until ceiling_perch

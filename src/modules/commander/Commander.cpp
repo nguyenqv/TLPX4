@@ -2614,6 +2614,21 @@ bool Commander::handleModeIntentionAndFailsafe()
 				   && current_setpoint.valid && current_setpoint.type == position_setpoint_s::SETPOINT_TYPE_TAKEOFF;
 	state.vehicle_type = _vehicle_status.vehicle_type;
 
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+
+	// On a ceiling no failsafe's mode can let go either. Those that can be deferred wait: ceiling_perch sees one
+	// waiting in failsafe_defer_state and lets go, and it acts once the vehicle is no longer reported attached (or
+	// when the time has run out). Set before the failsafes are looked at, so that the deferral begins and ends in
+	// the cycle the attachment does; the mode's own setting is applied again below, as always.
+	if (_ceiling_perch_attached) {
+		_failsafe.deferFailsafes(true, ceiling_perch_attached::FAILSAFE_DEFER_TIMEOUT_S);
+
+	} else {
+		_failsafe.deferFailsafes(_config_overrides.defer_failsafes, _config_overrides.defer_failsafes_timeout_s);
+	}
+
+#endif // CONFIG_MODULES_CEILING_PERCH
+
 	// There might have been a mode change request without changing the user intended mode.
 	// If a failsafe is active we must pass the request along as it might lead to a user-takeover.
 	bool mode_change_requested = _user_mode_intention.getHadModeChangeAndClear();
@@ -2642,9 +2657,10 @@ bool Commander::handleModeIntentionAndFailsafe()
 		// not (see CeilingPerchAttached.hpp). nav_state_user_intention, above, is what tells ceiling_perch.
 		const bool waited = _ceiling_perch_mode_wait.waiting();
 		const bool had_given_up = _ceiling_perch_mode_wait.gaveUp();
+		const bool failsafe_mode = ceiling_perch_attached::failsafeTakesVehicle(
+						   _failsafe.selectedAction() > FailsafeBase::Action::Warn, _user_mode_intention.get());
 		_vehicle_status.nav_state = _ceiling_perch_mode_wait.update(_ceiling_perch_attached,
-					    _ceiling_perch_status_letting_go, _failsafe.selectedAction() > FailsafeBase::Action::Warn,
-					    _vehicle_status.nav_state, hrt_absolute_time());
+					    _ceiling_perch_status_letting_go, failsafe_mode, _vehicle_status.nav_state, hrt_absolute_time());
 
 		if (_ceiling_perch_mode_wait.gaveUp() && !had_given_up) {
 			mavlink_log_critical(&_mavlink_log_pub, "Ceiling perch did not let go: taking the mode asked for\t");
@@ -2688,7 +2704,20 @@ bool Commander::handleModeIntentionAndFailsafe()
 	_mode_management.updateActiveConfigOverrides(_vehicle_status.nav_state, _config_overrides);
 
 	// Apply failsafe deferring & get the current state
-	_failsafe.deferFailsafes(_config_overrides.defer_failsafes, _config_overrides.defer_failsafes_timeout_s);
+	bool defer_failsafes = _config_overrides.defer_failsafes;
+	int defer_failsafes_timeout_s = _config_overrides.defer_failsafes_timeout_s;
+
+#if defined(CONFIG_MODULES_CEILING_PERCH)
+
+	// the deferral on a ceiling (above) stays
+	if (_ceiling_perch_attached) {
+		defer_failsafes = true;
+		defer_failsafes_timeout_s = ceiling_perch_attached::FAILSAFE_DEFER_TIMEOUT_S;
+	}
+
+#endif // CONFIG_MODULES_CEILING_PERCH
+
+	_failsafe.deferFailsafes(defer_failsafes, defer_failsafes_timeout_s);
 
 	if (_failsafe.failsafeDeferred()) {
 		_vehicle_status.failsafe_defer_state = vehicle_status_s::FAILSAFE_DEFER_STATE_WOULD_FAILSAFE;
@@ -3261,9 +3290,14 @@ void Commander::manualControlCheck()
 			const bool rotary_wing = (_vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
 			const bool overridable_mode = _vehicle_control_mode.flag_control_auto_enabled || _vehicle_control_mode.flag_control_offboard_enabled;
 
-			// Not while ceiling_perch has the vehicle on a ceiling: Position mode could not let go of it. The
-			// pilot takes over through ceiling_perch there, which lets go first.
-			if (manual_control_setpoint.sticks_moving && rotary_wing && overridable_mode && !_ceiling_perch_attached) {
+			// With ceiling_perch holding the vehicle on a ceiling, Position mode could not let go of it: asked for
+			// here, it waits in handleModeIntentionAndFailsafe() until ceiling_perch has let go. Not asked for
+			// again while a mode waits there: the vehicle stays in offboard mode meanwhile and the sticks may go
+			// on moving, and a mode the pilot has switched to (Altitude, Stabilized) is not replaced by Position.
+			const bool waits_on_ceiling = _ceiling_perch_attached
+						      && (_user_mode_intention.get() != vehicle_status_s::NAVIGATION_STATE_OFFBOARD);
+
+			if (manual_control_setpoint.sticks_moving && rotary_wing && overridable_mode && !waits_on_ceiling) {
 				// If no failsafe is active, directly change the mode, otherwise pass the request to the failsafe state machine
 				if (_failsafe.selectedAction() <= FailsafeBase::Action::Warn) {
 					if (_user_mode_intention.change(vehicle_status_s::NAVIGATION_STATE_POSCTL, ModeChangeSource::User, true)) {

@@ -40,9 +40,10 @@
  * collective thrust of every other mode stays above what the ducts' seal holds
  * on. Taken out of offboard mode there, the vehicle stays up until the battery
  * sags. So while ceiling_perch reports the vehicle attached, the commander
- * leaves a manual control loss and the sticks to it: it lets go first, and once
- * it reports the vehicle clear the commander acts as in any other flight. A
- * flight mode asked for meanwhile waits for the same (ModeWait).
+ * leaves a manual control loss to it: it lets go first, and once it reports the
+ * vehicle clear the commander acts as in any other flight. A flight mode asked
+ * for meanwhile waits for the same (ModeWait), the stick override's Position
+ * mode among them, and so do the failsafes that can be deferred.
  */
 
 #pragma once
@@ -80,6 +81,27 @@ static constexpr hrt_abstime MODE_WAIT_IDLE_MAX = 6 * 1000 * 1000; // [us]
 /// that cannot read it clear (no upward reading) ends within 5 s
 static constexpr hrt_abstime MODE_WAIT_MAX = 20 * 1000 * 1000; // [us]
 
+/// A failsafe held back while ceiling_perch has the vehicle on a ceiling acts after this at the latest, as
+/// MODE_WAIT_MAX for a mode. ceiling_perch lets go on seeing one wait (vehicle_status.failsafe_defer_state).
+static constexpr int FAILSAFE_DEFER_TIMEOUT_S = 20;
+
+/**
+ * Whether what the failsafe state machine has selected is a failsafe's mode, to be taken at once, and not part of a
+ * mode the user asked for, which waits (ModeWait).
+ *
+ * A mode the user asks for that cannot run (Position without a horizontal position) comes out of the state machine
+ * as a fallback action, above Warn like a failsafe, and one that is never deferred. Taken at once it would have a
+ * vehicle on a ceiling in Altitude mode. So with a mode asked for, whatever is selected waits with it: the vehicle
+ * is being let go already. With offboard still the user's mode, an action is a failsafe's.
+ *
+ * @param action_above_warn the selected action is more than a warning
+ * @param user_intended_mode the mode the user asked for
+ */
+static inline bool failsafeTakesVehicle(bool action_above_warn, uint8_t user_intended_mode)
+{
+	return action_above_warn && (user_intended_mode == vehicle_status_s::NAVIGATION_STATE_OFFBOARD);
+}
+
 /**
  * A flight mode asked for while ceiling_perch has the vehicle on a ceiling.
  *
@@ -89,7 +111,8 @@ static constexpr hrt_abstime MODE_WAIT_MAX = 20 * 1000 * 1000; // [us]
  * of a mode with the thrust on a stick, which can: the wait runs out after MODE_WAIT_IDLE_MAX on the ceiling with no
  * release going on, so not in the middle of one, and after MODE_WAIT_MAX whatever goes on.
  *
- * Only a mode the user asked for waits. A failsafe's is taken at once.
+ * Only a mode the user asked for waits. A failsafe's is taken at once (failsafeTakesVehicle()): those that can be
+ * deferred are deferred instead, by the commander, for as long as the vehicle is attached.
  */
 class ModeWait
 {

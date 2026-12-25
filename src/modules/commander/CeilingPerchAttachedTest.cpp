@@ -189,3 +189,26 @@ TEST(CeilingPerchAttached, ModeWaitStartsAfreshEachTime)
 	EXPECT_EQ(wait.update(true, false, false, LAND, 15_s + MODE_WAIT_IDLE_MAX - 10_ms), OFFBOARD);
 	EXPECT_EQ(wait.update(true, false, false, LAND, 15_s + MODE_WAIT_IDLE_MAX), LAND);
 }
+
+TEST(CeilingPerchAttached, AFailsafesModeIsTakenWithOffboardTheUsersMode)
+{
+	using ceiling_perch_attached::failsafeTakesVehicle;
+	EXPECT_TRUE(failsafeTakesVehicle(true, OFFBOARD));
+	EXPECT_FALSE(failsafeTakesVehicle(false, OFFBOARD));
+
+	// With a mode asked for, what the state machine selects is the mode it can give for it (Altitude for a Position
+	// that cannot run: a fallback action, above Warn, never deferred), or a failsafe that came while the vehicle is
+	// being let go for that mode already: both wait with it.
+	for (uint8_t nav_state = 0; nav_state < vehicle_status_s::NAVIGATION_STATE_MAX; nav_state++) {
+		if (nav_state != OFFBOARD) {
+			EXPECT_FALSE(failsafeTakesVehicle(true, nav_state));
+			EXPECT_FALSE(failsafeTakesVehicle(false, nav_state));
+		}
+	}
+
+	// and so the wait holds offboard mode for it
+	ceiling_perch_attached::ModeWait wait;
+	const uint8_t altctl = vehicle_status_s::NAVIGATION_STATE_ALTCTL;
+	EXPECT_EQ(wait.update(true, false, failsafeTakesVehicle(true, POSCTL), altctl, 10_s), OFFBOARD);
+	EXPECT_EQ(wait.update(false, true, failsafeTakesVehicle(true, POSCTL), altctl, 11_s), altctl);
+}
