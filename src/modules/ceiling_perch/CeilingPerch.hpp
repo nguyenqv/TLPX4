@@ -206,7 +206,10 @@ private:
 	float _hover_thrust_estimate{NAN}; ///< latest from the hover thrust estimator
 	bool _hover_thrust_estimate_valid{false};
 	float _battery_remaining{-1.f};   ///< remaining charge of the battery, -1 when unknown
-	bool _battery_low{false};         ///< at PERCH_BAT_RES or critical
+	bool _battery_low{true};          ///< at PERCH_BAT_RES, critical, or (where the perch is to end on it) without data
+	bool _battery_fresh{false};       ///< a connected battery reported within BatteryReserve::TIMEOUT
+	ceiling_perch::BatteryReserve _battery{};
+	hrt_abstime _battery_timestamp{0}; ///< when it last reported
 	bool _local_position_invalid{false}; ///< commander finds the horizontal position too uncertain for position modes
 	bool _manual_control_lost{true};  ///< commander has no manual control
 	esc_status_s _esc_status{};       ///< the latest: each ESC's speed ages by its own time stamp
@@ -218,6 +221,7 @@ private:
 	float _gap{NAN};                  ///< [m] vertical gap from the latest valid reading, NaN when invalid
 	uint8_t _sensor_quality{0};
 	float _sensor_min_distance{0.f};  ///< [m] the upward sensor's minimum range
+	float _sensor_max_distance{NAN};  ///< [m] and its maximum, which some report for no target
 	hrt_abstime _sensor_timestamp{0}; ///< time of the latest fresh upward message, valid or not
 	bool _sensor_new{false};          ///< a new upward message this cycle
 	float _z_ceiling{NAN};            ///< local z (NED) of the ceiling from the latest valid gap
@@ -274,7 +278,18 @@ private:
 	float _z_release{NAN};
 	float _z_catch{NAN};
 	bool _catch_from_sensor{false};
-	bool _catch_on_velocity{false};   ///< the catch holds zero horizontal velocity instead of a position
+	ceiling_perch::CatchHeight _catch_height{};
+	ceiling_perch::Persistence _sealed_in_brake{};
+	int _reseals{0};                  ///< times a detached vehicle sealed on again in the brake and perched on
+	float _hold_start{NAN};           ///< [s] perch time of the first contact: PERCH_HOLD_T counts from it
+	bool _catch_on_velocity{false};   ///< holding zero horizontal velocity and the height (from the catch on), not a position
+	bool _sealed{false};              ///< on the ceiling with evidence of the seal: EKF2 holds the horizontal velocity at zero on it
+	ceiling_perch::Persistence _held_up{};
+	ceiling_perch::ResetCounter _xy_resets{};
+	ceiling_perch::ResetCounter _z_resets{};
+	ceiling_perch::ResetCounter _vz_resets{};
+	ceiling_perch::ResetCounter _heading_resets{};
+	float _hover_thrust_climb{NAN};   ///< hover thrust the perch went up on, to check the brake's against
 	float _thrust{NAN};               ///< collective thrust setpoint while on attitude setpoints
 
 	// thrusts and rotor speeds

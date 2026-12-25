@@ -20,6 +20,7 @@ uint8 PHASE_CATCH = 8 # Holding PERCH_CATCH_GAP below the ceiling
 uint8 PHASE_LAND = 9 # Landing
 uint8 PHASE_DONE = 10 # Finished or stopped
 
+bool sealed # On the ceiling with evidence of it: the gap read closed, the rotors unloaded, or held up on less than hover thrust. EKF2 fuses zero horizontal velocity on this
 bool attached # On the ceiling, about to be (the last of the creep, or not climbing on a high thrust), or not yet seen clear of it after a release, when the catch has read the ceiling above the vehicle again. No other flight mode can let go
 bool hand_back # The catch is over, and the vehicle is held for the offboard source that asked for this perch to take back; it lands if the source does not
 

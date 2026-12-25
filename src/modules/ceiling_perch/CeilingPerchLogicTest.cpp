@@ -1904,6 +1904,104 @@ TEST(CeilingPerchLogic, SpeedReferenceSaysWhyThereIsNone)
 	EXPECT_FALSE(std::isfinite(chooseSpeedReference(nothing, nothing).speed));
 }
 
+TEST(CeilingPerchLogic, ResetCounterSeesTheEstimatorsResets)
+{
+	ResetCounter counter;
+	EXPECT_FALSE(counter.changed(7)); // wherever it stands when first looked at
+	EXPECT_FALSE(counter.changed(7));
+	EXPECT_TRUE(counter.changed(8));
+	EXPECT_FALSE(counter.changed(8));
+	EXPECT_TRUE(counter.changed(0)); // it wraps
+}
+
+TEST(CeilingPerchLogic, HoverThrustAfterThePerchFollowsTheOneBefore)
+{
+	// the brake's measurement in the flights: 0.182 after a climb on 0.189
+	EXPECT_TRUE(hoverThrustFollows(0.182f, 0.189f));
+	// a battery that sagged over a long perch
+	EXPECT_TRUE(hoverThrustFollows(0.26f, 0.189f));
+	// measured with the ceiling still carrying weight, or on a bump: not the vehicle's
+	EXPECT_FALSE(hoverThrustFollows(0.12f, 0.189f));
+	EXPECT_FALSE(hoverThrustFollows(0.35f, 0.189f));
+	EXPECT_FALSE(hoverThrustFollows(NAN, 0.189f));
+	EXPECT_FALSE(hoverThrustFollows(0.182f, NAN));
+	EXPECT_FALSE(hoverThrustFollows(0.182f, 0.f));
+}
+
+TEST(CeilingPerchLogic, BatteryReserveWantsFreshData)
+{
+	BatteryReserve battery;
+	// regression: no battery data read as "not low", and a perch held until told stayed up until the brown-out
+	EXPECT_TRUE(battery.low(0.f, 0.15f));
+	EXPECT_FALSE(battery.fresh(0.f));
+	EXPECT_FLOAT_EQ(battery.remaining(), -1.f);
+	battery.reading(0.8f, false);
+	EXPECT_TRUE(battery.fresh(1.f));
+	EXPECT_FALSE(battery.low(1.f, 0.15f));
+	// the data stopping counts as the reserve reached
+	EXPECT_TRUE(battery.low(BatteryReserve::TIMEOUT + 0.1f, 0.15f));
+	// at the reserve, and critical whatever the reserve
+	battery.reading(0.15f, false);
+	EXPECT_TRUE(battery.low(0.f, 0.15f));
+	EXPECT_FALSE(battery.low(0.f, 0.f));
+	battery.reading(0.5f, true);
+	EXPECT_TRUE(battery.low(0.f, 0.f));
+	// a remaining charge that is not known (-1) is not at the reserve by itself
+	battery.reading(-1.f, false);
+	EXPECT_FALSE(battery.low(0.f, 0.15f));
+}
+
+TEST(CeilingPerchLogic, CatchHeightFromTheMedianOfReadingsThatFit)
+{
+	// let go at z = -2.90 (down positive); the catch is to hold 0.45 m under the ceiling
+	const float catch_gap = 0.45f;
+	const float max_gap = 4.f;
+	CatchHeight height;
+	EXPECT_FALSE(height.update(true, true, 0.10f, max_gap, 0.10f, -2.80f, catch_gap));
+	EXPECT_FALSE(height.update(false, true, 0.10f, max_gap, 0.10f, -2.80f, catch_gap)); // the same reading again
+	EXPECT_FALSE(height.update(true, true, 0.13f, max_gap, 0.12f, -2.78f, catch_gap));
+	EXPECT_TRUE(height.update(true, true, 0.15f, max_gap, 0.15f, -2.75f, catch_gap));
+	// each puts the ceiling at z = -2.90 or -2.91: held 0.45 m under it
+	EXPECT_NEAR(height.z(), -2.90f + catch_gap, 0.011f);
+	// placed once
+	EXPECT_TRUE(height.update(true, true, 1.f, max_gap, 1.f, -1.90f, catch_gap));
+	EXPECT_NEAR(height.z(), -2.90f + catch_gap, 0.011f);
+}
+
+TEST(CeilingPerchLogic, CatchHeightNotFromAReadingThatCannotBe)
+{
+	const float catch_gap = 0.45f;
+	const float max_gap = 4.f;
+	CatchHeight height;
+
+	// regression: "no target" reported as the sensor's maximum placed the catch 3.5 m up, into the ceiling
+	for (int i = 0; i < 10; i++) {
+		EXPECT_FALSE(height.update(true, true, 4.f, max_gap, 0.1f, -2.8f, catch_gap));
+	}
+
+	// a reading that does not fit the drop since the release (a glitch, something passing over the sensor)
+	EXPECT_FALSE(height.update(true, true, 1.5f, max_gap, 0.1f, -2.8f, catch_gap));
+	// still at the ceiling, an invalid one, one without a height to go with it
+	EXPECT_FALSE(height.update(true, true, 0.02f, max_gap, 0.02f, -2.88f, catch_gap));
+	EXPECT_FALSE(height.update(true, false, 0.2f, max_gap, 0.2f, -2.7f, catch_gap));
+	EXPECT_FALSE(height.update(true, true, 0.2f, max_gap, 0.2f, NAN, catch_gap));
+	EXPECT_FALSE(height.placed());
+	EXPECT_FALSE(std::isfinite(height.z()));
+
+	// one outlier among good ones does not move the median
+	height.reset();
+	height.update(true, true, 0.10f, max_gap, 0.10f, -2.80f, catch_gap);
+	height.update(true, true, 0.29f, max_gap, 0.12f, -2.78f, catch_gap); // fits by 0.17 m, and is wrong
+	EXPECT_TRUE(height.update(true, true, 0.15f, max_gap, 0.15f, -2.75f, catch_gap));
+	EXPECT_NEAR(height.z(), -2.90f + catch_gap, 0.011f);
+
+	// without a height estimate to check against, the readings alone
+	height.reset();
+	height.update(true, true, 0.10f, NAN, NAN, -2.80f, catch_gap);
+	height.update(true, true, 0.12f, NAN, NAN, -2.78f, catch_gap);
+	EXPECT_TRUE(height.update(true, true, 0.15f, NAN, NAN, -2.75f, catch_gap));
+}
+
 TEST(CeilingPerchLogic, HandBackTakenWhenTheSourceSends)
 {
 	// offered on the first call; held until the source's setpoints arrive, then stop at once

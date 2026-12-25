@@ -85,6 +85,28 @@ inline float clamp(float value, float low, float high)
 constexpr float GRAVITY = 9.80665f; // [m/s^2]
 
 /**
+ * Median of a few values, which it sorts in place.
+ *
+ * @param values the values, at least one
+ * @param size how many
+ */
+inline float medianOf(float values[], int size)
+{
+	for (int i = 1; i < size; i++) { // insertion sort: a handful
+		const float x = values[i];
+		int j = i;
+
+		for (; (j > 0) && (values[j - 1] > x); j--) {
+			values[j] = values[j - 1];
+		}
+
+		values[j] = x;
+	}
+
+	return (size % 2) ? values[size / 2] : 0.5f * (values[size / 2 - 1] + values[size / 2]);
+}
+
+/**
  * Whether a condition has held, without a break, for a given time.
  */
 class Persistence
@@ -114,6 +136,150 @@ public:
 
 private:
 	float _since{NAN};
+};
+
+/**
+ * A counter the estimator raises each time it resets a state: whether it has
+ * moved since it was last looked at. Positions kept from before a reset are
+ * off by the reset's step.
+ */
+class ResetCounter
+{
+public:
+	/** @return true when the counter has changed since the last call; never on the first */
+	bool changed(uint8_t counter)
+	{
+		const bool moved = _seen && (counter != _counter);
+		_counter = counter;
+		_seen = true;
+		return moved;
+	}
+
+private:
+	uint8_t _counter{0};
+	bool _seen{false};
+};
+
+/**
+ * Whether a hover thrust measured after a perch can be what the hover thrust
+ * before it has become: the battery sags over a perch, so it may have risen,
+ * by up to rise; it does not fall by more than fall (a measurement taken with
+ * the ceiling still carrying part of the weight reads low).
+ */
+inline bool hoverThrustFollows(float measured, float before, float fall = 0.2f, float rise = 0.5f)
+{
+	return std::isfinite(measured) && std::isfinite(before) && (before > 0.f)
+	       && (measured > (1.f - fall) * before) && (measured < (1.f + rise) * before);
+}
+
+/**
+ * Whether the battery is at its reserve, for a perch that has to come down on
+ * it: at the reserve, critical, or with no fresh data to tell. A perch that
+ * holds until told has nothing else to end it, and stays up until the battery
+ * browns out if the data stops.
+ */
+class BatteryReserve
+{
+public:
+	static constexpr float TIMEOUT = 3.f; ///< [s] without a message from a connected battery: no data
+
+	/** A message from a connected battery. */
+	void reading(float remaining, bool critical)
+	{
+		_remaining = remaining;
+		_critical = critical;
+		_seen = true;
+	}
+
+	/** @param age [s] since that message */
+	bool fresh(float age) const { return _seen && (age >= 0.f) && (age <= TIMEOUT); }
+
+	/**
+	 * @param age [s] since the last message
+	 * @param reserve remaining charge at which the perch ends (0 to 1); <= 0: no reserve
+	 * @return true at the reserve or critical, and without fresh data
+	 */
+	bool low(float age, float reserve) const
+	{
+		if (!fresh(age)) {
+			return true;
+		}
+
+		return _critical || ((reserve > 0.f) && (_remaining >= 0.f) && (_remaining <= reserve));
+	}
+
+	/** Remaining charge at the last message, -1 without one. */
+	float remaining() const { return _seen ? _remaining : -1.f; }
+
+private:
+	float _remaining{-1.f};
+	bool _critical{false};
+	bool _seen{false};
+};
+
+/**
+ * Where to hold the vehicle under the ceiling after it has let go: placed by
+ * the ceiling itself, from the upward sensor, because the height estimate may
+ * have drifted while perched. From the median of a few new readings, each of
+ * which shows the vehicle off the ceiling, is not the sensor's maximum (some
+ * report no target as that) and fits how far the vehicle has dropped since the
+ * release. One reading taken as it came could place the hold metres up, in
+ * the ceiling.
+ */
+class CatchHeight
+{
+public:
+	static constexpr int READINGS = 3;
+	static constexpr float MIN_GAP = 0.05f;        ///< [m] under this the vehicle is still at the ceiling
+	static constexpr float MAX_FRACTION = 0.95f;   ///< of the sensor's maximum
+	static constexpr float DROP_TOLERANCE = 0.2f;  ///< [m] the reading against the drop since the release
+
+	void reset()
+	{
+		_count = 0;
+		_z = NAN;
+	}
+
+	/**
+	 * @param reading_new whether an upward reading arrived since the last call
+	 * @param gap_valid whether it is a valid gap
+	 * @param gap [m] gap to the ceiling
+	 * @param max_gap [m] the sensor's maximum, as a gap; NaN when unknown
+	 * @param drop [m] how far the height estimate puts the vehicle under where it let go; NaN when unknown
+	 * @param z local z (down positive) now
+	 * @param catch_gap [m] gap to hold
+	 * @return true once placed
+	 */
+	bool update(bool reading_new, bool gap_valid, float gap, float max_gap, float drop, float z, float catch_gap)
+	{
+		if (placed() || !reading_new || !gap_valid || !std::isfinite(gap) || !std::isfinite(z)) {
+			return placed();
+		}
+
+		const bool off_ceiling = gap > MIN_GAP;
+		const bool in_range = !std::isfinite(max_gap) || (gap < MAX_FRACTION * max_gap);
+		const bool fits = !std::isfinite(drop) || (std::fabs(gap - drop) < DROP_TOLERANCE);
+
+		if (off_ceiling && in_range && fits) {
+			_candidates[_count++] = z + (catch_gap - gap);
+
+			if (_count >= READINGS) {
+				_z = medianOf(_candidates, _count);
+			}
+		}
+
+		return placed();
+	}
+
+	bool placed() const { return std::isfinite(_z); }
+
+	/** Local z to hold; NaN until placed. */
+	float z() const { return _z; }
+
+private:
+	float _candidates[READINGS] {};
+	int _count{0};
+	float _z{NAN};
 };
 
 /**
@@ -229,28 +395,6 @@ struct EscReading {
 	float age{NAN};     ///< [s] since the ESC reported it, by its own time stamp
 	bool online{false};
 };
-
-/**
- * Median of a few values, which it sorts in place.
- *
- * @param values the values, at least one
- * @param size how many
- */
-inline float medianOf(float values[], int size)
-{
-	for (int i = 1; i < size; i++) { // insertion sort: a handful
-		const float x = values[i];
-		int j = i;
-
-		for (; (j > 0) && (values[j - 1] > x); j--) {
-			values[j] = values[j - 1];
-		}
-
-		values[j] = x;
-	}
-
-	return (size % 2) ? values[size / 2] : 0.5f * (values[size / 2 - 1] + values[size / 2]);
-}
 
 /**
  * The rotors' speed from the ESCs' telemetry, at one moment.

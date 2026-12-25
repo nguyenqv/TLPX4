@@ -127,14 +127,14 @@ parameters:
       type: float
       default: 0.45
       min: 0.15
-      max: 3.0
+      max: 1.0
       decimal: 2
       increment: 0.05
       unit: m
     PERCH_BAT_RES:
       description:
         short: Battery reserve for leaving the ceiling
-        long: Remaining battery charge at which the vehicle lets go of the ceiling (or stops climbing to it) and lands, keeping enough to release, catch and land. A critical battery warning does the same. A perch does not start below it. Set to 0 to act on the critical warning only.
+        long: Remaining battery charge at which the vehicle lets go of the ceiling (or stops climbing to it) and lands, keeping enough to release, catch and land. A critical battery warning does the same, and so does 3 s without battery data, with a reserve set or with PERCH_HOLD_T -1. A perch does not start below it, or without battery data. Set to 0 to act on the critical warning only.
       type: float
       default: 0.15
       min: 0.0
