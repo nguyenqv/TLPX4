@@ -47,7 +47,9 @@ namespace
 constexpr hrt_abstime LOOP_INTERVAL = 10_ms;    // setpoint stream, as fast as a companion's
 constexpr hrt_abstime SENSOR_TIMEOUT = 300_ms;  // no upward message for this long: the sensor is silent
 constexpr hrt_abstime FLOOR_SENSOR_TIMEOUT = 1_s; // no downward message for this long: no downward sensor
-constexpr hrt_abstime ESC_TIMEOUT = 100_ms;     // ESC telemetry older than this is stale
+constexpr hrt_abstime ESC_TIMEOUT = 100_ms;     // an ESC's speed older than this, by its own time stamp, is stale
+constexpr float DRIVEN_THRUST = 0.02f;          // collective thrust above which a rotor at zero is not believed
+constexpr float HOLD_FLOOR_MARGIN = 0.03f;      // [hover fractions] the hold never comes this close to the release thrust
 constexpr hrt_abstime EXIT_TIMEOUT = 3_s;       // stopped: for the release, the brake and the hand-over
 constexpr hrt_abstime HANDOVER_RETRY = 500_ms;  // stopped: before asking for the next mode while one is refused
 
@@ -328,26 +330,22 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 			       || (battery_status.warning >= battery_status_s::WARNING_CRITICAL);
 	}
 
-	esc_status_s esc_status;
+	// The rotors' speed: every cycle from the latest message, each ESC's speed aged by its own time stamp. A
+	// message can be new and carry an old speed (a failed decode repeats the last one).
+	_esc_status_sub.update(&_esc_status);
+	EscReading escs[esc_status_s::CONNECTED_ESC_MAX] {};
+	const int esc_count = math::min(static_cast<int>(_esc_status.esc_count), static_cast<int>(esc_status_s::CONNECTED_ESC_MAX));
 
-	if (_esc_status_sub.update(&esc_status)) {
-		float sum = 0.f;
-		int count = 0;
-
-		for (int i = 0; i < math::min(static_cast<int>(esc_status.esc_count), static_cast<int>(esc_status_s::CONNECTED_ESC_MAX)); i++) {
-			if (esc_status.esc_online_flags & (1 << i)) {
-				sum += fabsf(static_cast<float>(esc_status.esc[i].esc_rpm));
-				count++;
-			}
-		}
-
-		_rotor_speed = (count > 0) ? sum / count : NAN;
-		_esc_timestamp = esc_status.timestamp;
+	for (int i = 0; i < esc_count; i++) {
+		const hrt_abstime reported = _esc_status.esc[i].timestamp;
+		escs[i].speed = fabsf(static_cast<float>(_esc_status.esc[i].esc_rpm));
+		escs[i].age = (reported == 0) ? INFINITY : ((now > reported) ? 1e-6f * static_cast<float>(now - reported) : 0.f);
+		escs[i].online = _esc_status.esc_online_flags & (1 << i);
 	}
 
-	if ((_esc_timestamp == 0) || (now > _esc_timestamp + ESC_TIMEOUT)) {
-		_rotor_speed = NAN;
-	}
+	const bool driven = armed() && PX4_ISFINITE(_collective_thrust) && (_collective_thrust > DRIVEN_THRUST);
+	const float dt = (_last_run > 0) ? math::constrain(1e-6f * static_cast<float>(now - _last_run), 0.f, 0.1f) : 0.f;
+	_rotor_speed = _rotor_speed_tracker.update(escs, esc_count, driven, dt, 1e-6f * static_cast<float>(ESC_TIMEOUT));
 
 	failsafe_flags_s failsafe_flags;
 
@@ -517,9 +515,11 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_takeoff_thrust_count = 0;
 		_climb_thrust_sum = 0.f;
 		_climb_thrust_count = 0;
-		_climb_speed_sum = 0.f;
-		_climb_speed_count = 0;
+		_climb_reference.reset();
+		_hover_reference.reset();
+		_rotor_speed_tracker.reset();
 		_speed_reference = NAN;
+		_thrust_invalid_reported = false;
 		_contact_time = NAN;
 		_down_speed_release = NAN;
 		_hover_thrust = NAN;
@@ -886,6 +886,8 @@ void CeilingPerch::step(const hrt_abstime now)
 		if ((t > TAKEOFF_RAMP_TIME + TAKEOFF_SETTLE_TIME) && PX4_ISFINITE(_collective_thrust)) {
 			_takeoff_thrust_sum += _collective_thrust;
 			_takeoff_thrust_count++;
+			// and the rotors' speed on it: a climb too short to measure it leaves this one
+			_hover_reference.add(_rotor_speed, _collective_thrust);
 		}
 
 		if (!hoverThrustPlausible(_hover_thrust_ref) && (t > TAKEOFF_TIME)) {
@@ -936,11 +938,7 @@ void CeilingPerch::step(const hrt_abstime now)
 			if ((t > CLIMB_RAMP_TIME) && PX4_ISFINITE(_collective_thrust)) {
 				_climb_thrust_sum += _collective_thrust;
 				_climb_thrust_count++;
-
-				if (PX4_ISFINITE(_rotor_speed)) {
-					_climb_speed_sum += _rotor_speed;
-					_climb_speed_count++;
-				}
+				_climb_reference.add(_rotor_speed, _collective_thrust);
 			}
 
 			if (approachChecks(time, climb, now)) {
@@ -1082,19 +1080,23 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 		_hover_thrust_source = "the climb's";
 
 	} else if (!hoverThrustPlausible(_hover_thrust_ref)) {
-		// neither a measurement nor an estimate yet: the thrust that flew the creep
-		_hover_thrust_ref = hoverThrustPlausible(_hover_thrust_estimate) ? _hover_thrust_estimate : _collective_thrust;
+		// neither a measurement nor an estimate yet: the thrust that flew the creep. Every thrust from here on is a
+		// fraction of this: it has to be a number, and a plausible one.
+		_hover_thrust_ref = hoverThrustPlausible(_hover_thrust_estimate) ? _hover_thrust_estimate :
+				    math::constrain(PX4_ISFINITE(_collective_thrust) ? _collective_thrust : 0.5f * HOVER_THRUST_MAX,
+						    HOVER_THRUST_MIN, HOVER_THRUST_MAX);
 		_hover_thrust_source = "the estimator's";
 	}
 
-	_speed_reference = (_climb_speed_count >= CLIMB_SAMPLES_MIN) ? _climb_speed_sum / _climb_speed_count : NAN;
-
-	if (!(_speed_reference > 0.f)) {
-		_speed_reference = NAN;
-	}
+	// the rotor speed the hold is a fraction of: the steady climb's, else the take-off hover's, checked against each
+	// other where both were measured
+	const SpeedReferenceChoice reference = chooseSpeedReference(_climb_reference, _hover_reference);
+	_speed_reference = reference.speed;
 
 	PerchHold::Config config{};
 	config.hold = _param_perch_hold_frac.get();
+	// never held as low as the thrust that is to let go
+	config.floor = math::min(_param_perch_rel_frac.get() + HOLD_FLOOR_MARGIN, config.hold);
 	config.speed_target = ((_param_perch_spd_hold.get() > 0.f) && PX4_ISFINITE(_speed_reference)) ?
 			      _param_perch_spd_hold.get() : NAN;
 	config.topup_gap = _param_perch_topup_gap.get();
@@ -1102,7 +1104,7 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 	config.probe = _param_perch_spd_probe.get();
 	config.probe_margin = _param_perch_spd_margin.get();
 	config.probe_min = _param_perch_spd_min.get();
-	config.climb_thrust = PX4_ISFINITE(climb_thrust) ? climb_thrust / _hover_thrust_ref : NAN;
+	config.climb_thrust = PX4_ISFINITE(reference.thrust) ? reference.thrust / _hover_thrust_ref : NAN;
 
 	const float thrust_contact = PX4_ISFINITE(_collective_thrust) ? _collective_thrust / _hover_thrust_ref : NAN;
 	const float speed_contact = PX4_ISFINITE(_speed_reference) ? _rotor_speed / _speed_reference : NAN;
@@ -1110,8 +1112,34 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 
 	PX4_INFO("contact: hover thrust %.3f (%s)", (double)_hover_thrust_ref, _hover_thrust_source);
 
-	if ((_param_perch_spd_hold.get() > 0.f) && !PX4_ISFINITE(_speed_reference)) {
-		PX4_WARN("no ESC speed telemetry in the climb: holding PERCH_HOLD_FRAC open-loop");
+	if (_param_perch_spd_hold.get() > 0.f) {
+		// why the rotor speed is not held, when it is not
+		switch (reference.source) {
+		case SpeedReferenceSource::Climb:
+			break;
+
+		case SpeedReferenceSource::Hover:
+			PX4_INFO("rotor speed reference from the take-off hover: the climb was too short (%d samples)",
+				 _climb_reference.count());
+			break;
+
+		case SpeedReferenceSource::NoTelemetry:
+			PX4_WARN("no ESC speed telemetry in the take-off or the climb: holding PERCH_HOLD_FRAC open-loop");
+			break;
+
+		case SpeedReferenceSource::TooShort:
+			PX4_WARN("climb too short for a rotor speed reference (%d samples) and no take-off hover: holding PERCH_HOLD_FRAC open-loop",
+				 _climb_reference.count());
+			break;
+
+		case SpeedReferenceSource::Unsteady:
+			PX4_WARN("the rotors' speed was not steady in the climb: holding PERCH_HOLD_FRAC open-loop");
+			break;
+
+		case SpeedReferenceSource::Disagree:
+			PX4_WARN("the rotors' speeds in the climb and the take-off hover do not fit their thrusts: holding PERCH_HOLD_FRAC open-loop");
+			break;
+		}
 	}
 
 	enter(ceiling_perch_status_s::PHASE_PERCHED, now);
@@ -1132,10 +1160,33 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 	// the estimate's bias, as the downward sensor sees it, taken out: a biased estimate does not trigger top-ups
 	const float floor_bias = _floor_speed_bias.bias();
 	in.down_speed = _vehicle_local_position.vz + (PX4_ISFINITE(floor_bias) ? floor_bias : 0.f);
-	_thrust = math::constrain(_perch_hold.update(in) * _hover_thrust_ref, 0.f, 1.f);
+	const float hold = _perch_hold.update(in) * _hover_thrust_ref;
+
+	// never not a number: the thrust before stays
+	if (PX4_ISFINITE(hold)) {
+		_thrust = math::constrain(hold, 0.f, 1.f);
+
+	} else if (!PX4_ISFINITE(_thrust)) {
+		_thrust = math::constrain(_collective_thrust, 0.f, 1.f);
+	}
+
 	publishAttitude(_thrust, (t > FOLLOW_ATTITUDE_AFTER) ? Quatf(_vehicle_attitude.q) : levelAttitude(), now);
 
 	const uint16_t events = _perch_hold.events();
+
+	if (events & PerchHold::EVENT_TOPUP_TIMEOUT) {
+		PX4_WARN("top-up ended by time, not seen sealed (gap %.1f mm read as %.1f mm of offset from here on)",
+			 (double)(1000.f * _gap), (double)(1000.f * _perch_hold.gapBaseline()));
+	}
+
+	if (events & PerchHold::EVENT_SPEED_BACK) {
+		PX4_INFO("ESC speed telemetry back: holding the rotors' speed again");
+	}
+
+	if ((events & PerchHold::EVENT_THRUST_INVALID) && !_thrust_invalid_reported) {
+		_thrust_invalid_reported = true;
+		PX4_ERR("hold thrust not a number: keeping the last thrust");
+	}
 
 	if (events & PerchHold::EVENT_TOPUP_GAP) {
 		PX4_WARN("gap opening (%.1f mm, down %.2f m/s): thrust top-up %d", (double)(1000.f * _gap),
@@ -1891,6 +1942,7 @@ int CeilingPerch::print_status()
 		 floorSensorAlive(now) ? "reading" : "silent", (double)_floor_speed_bias.bias(), (double)_floor_agreed_for);
 	PX4_INFO("hover thrust estimate %.3f, battery %.0f %% remaining, reserve %.0f %%", (double)_hover_thrust_estimate,
 		 (double)(100.f * _battery_remaining), (double)(100.f * _param_perch_bat_res.get()));
+	PX4_INFO("rotor speed from the ESCs: %.0f (%d reporting)", (double)_rotor_speed, _esc_status.esc_count);
 
 	if (active()) {
 		PX4_INFO("hover thrust reference %.3f", (double)_hover_thrust_ref);
@@ -1967,9 +2019,11 @@ Thrusts are fractions of the hover thrust measured in the steady climb (else the
 estimator's). On the ceiling it flies attitude and collective-thrust setpoints:
 the thrust eases to PERCH_HOLD_FRAC and the attitude setpoint follows the
 measured attitude, so the rate integrators do not wind up. With ESC speed
-telemetry it holds the mean rotor speed at PERCH_SPD_HOLD of the climb's
-instead. A gap above PERCH_TOPUP_GAP, or the rotors slowing PERCH_SEAL_DROP
-below the held speed, tops the thrust up until it seals again.
+telemetry it holds the rotors' speed (the median of the ESCs that report a
+fresh one and agree) at PERCH_SPD_HOLD of the speed measured in the steady
+climb, else in the take-off hover; without that speed it says why and holds
+the thrust. A gap above PERCH_TOPUP_GAP, or the rotors slowing PERCH_SEAL_DROP
+below the held speed, tops the thrust up until it seals again, 2 s at most.
 
 After PERCH_HOLD_T, on 'release', at the battery reserve, when the pilot moves a
 stick past half travel or manual control is lost (if it has been there on this

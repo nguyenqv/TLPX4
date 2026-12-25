@@ -536,6 +536,10 @@ struct HoldRun {
 	float thrust{NAN};
 	int detached{0};
 	int speed_lost_events{0};
+	int speed_back_events{0};
+	int topup_timeouts{0};
+	int invalid_events{0};
+	float gap_offset{0.f}; // [m] the upward sensor reads this much more than the gap (PERCH_TOP_OFF off)
 
 	void start(const PerchHold::Config &config)
 	{
@@ -554,12 +558,15 @@ struct HoldRun {
 			in.speed = telemetry ? plant.rotor_speed : NAN;
 			in.thrust = plant.thrust;
 			in.gap_valid = (blind_gap <= 0.f) || (plant.gap > blind_gap);
-			in.gap = in.gap_valid ? plant.gap : NAN;
+			in.gap = in.gap_valid ? plant.gap + gap_offset : NAN;
 			in.down_speed_valid = true;
 			in.down_speed = plant.down_speed;
 			thrust = hold.update(in);
 			detached += (hold.events() & PerchHold::EVENT_DETACHED) ? 1 : 0;
 			speed_lost_events += (hold.events() & PerchHold::EVENT_SPEED_LOST) ? 1 : 0;
+			speed_back_events += (hold.events() & PerchHold::EVENT_SPEED_BACK) ? 1 : 0;
+			topup_timeouts += (hold.events() & PerchHold::EVENT_TOPUP_TIMEOUT) ? 1 : 0;
+			invalid_events += (hold.events() & PerchHold::EVENT_THRUST_INVALID) ? 1 : 0;
 			plant.step(DT, thrust, push);
 			t += DT;
 		}
@@ -620,12 +627,17 @@ TEST(CeilingPerchLogic, HoldEndsATopUpWithNeitherGapNorSpeed)
 	run.run(8.f + BUMP_TIME, 2.f * BUMP, false); // the hold thrust leaves more margin: a harder bump
 	run.run(8.f + BUMP_TIME + 1.f, 0.f, false);
 	EXPECT_TRUE(run.hold.topupActive());
+	run.run(12.f, 0.f, false);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.topup_timeouts, 1);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_NEAR(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST, 0.002f);
 	run.run(60.f, 0.f, false);
 	EXPECT_EQ(run.hold.topups(), 1);
 	EXPECT_EQ(run.detached, 0);
-	EXPECT_FALSE(run.hold.topupActive());
 	EXPECT_LT(run.plant.gap, 0.0005f);
-	EXPECT_NEAR(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST, 0.01f);
+	EXPECT_GE(run.thrust, 0.8f); // the step fades
+	EXPECT_LT(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST);
 }
 
 TEST(CeilingPerchLogic, HoldTopsUpOnceAfterABump)
@@ -696,8 +708,157 @@ TEST(CeilingPerchLogic, HoldOpenLoopWithoutTelemetry)
 	run.run(5.f + BUMP_TIME, 2.f * BUMP, false); // the hold thrust leaves more margin: a harder bump
 	run.run(15.f, 0.f, false);
 	EXPECT_EQ(run.hold.topups(), 1);
-	EXPECT_FLOAT_EQ(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST);
+	EXPECT_NEAR(run.thrust, 0.8f + PerchHold::TOPUP_STEP_THRUST, 0.006f); // less what has faded in 10 s
 	EXPECT_EQ(run.speed_lost_events, 0);
+}
+
+TEST(CeilingPerchLogic, HoldTakesTheLoopBackWithoutAStep)
+{
+	// Telemetry lost in the ramp after contact, with the loop far from settled, and back 10 s later: the target
+	// has eased down meanwhile, the rotors still turn on the thrust held. Regression: the loop came back on its
+	// old integrator and the new error, a step down in thrust. It takes over from the thrust held.
+	HoldRun run;
+	run.start(speedHold());
+	run.run(0.5f);
+	run.run(10.f, 0.f, false);
+	const float held = run.thrust;
+	ASSERT_GT(run.plant.rotor_speed, 0.95f); // well above the target of 0.85
+	run.run(10.f + DT);
+	EXPECT_NEAR(run.thrust, held, 0.005f);
+	EXPECT_EQ(run.speed_back_events, 1);
+	run.run(25.f);
+	EXPECT_NEAR(run.plant.rotor_speed, 0.85f, 0.005f);
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_EQ(run.hold.topups(), 0);
+}
+
+TEST(CeilingPerchLogic, HoldDoesNotProbeWithoutTelemetry)
+{
+	// Regression: with the telemetry gone the probe went on lowering a target nothing was held to, with no seal
+	// monitor to stop it, and the loop came back to a target far down.
+	HoldRun run;
+	PerchHold::Config config = speedHold();
+	config.probe = true;
+	run.start(config);
+	run.run(6.f);
+	ASSERT_TRUE(run.hold.probeState() == SpeedProbe::State::Probing);
+	const float target = run.hold.speedTarget();
+	run.run(26.f, 0.f, false);
+	EXPECT_NEAR(run.hold.speedTarget(), target, 1e-4f);
+	run.run(28.f);
+	EXPECT_LT(run.hold.speedTarget(), target); // and on from there
+	EXPECT_GT(run.hold.speedTarget(), target - 0.02f);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldEndsATopUpOnAGapThatIsNotThere)
+{
+	// PERCH_TOP_OFF 6 mm off: sealed, the sensor reads 6 mm, over the top-up gap. Regression: the first top-up
+	// never ended (the gap never read closed), the thrust stayed at contact's, the seal monitor and the probe
+	// waited. It ends by time, and the reading is taken as the sensor's offset.
+	HoldRun run;
+	run.gap_offset = 0.006f;
+	run.start(speedHold());
+	run.run(5.f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.topup_timeouts, 1);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_NEAR(run.hold.gapBaseline(), 0.006f, 0.0005f);
+	run.run(20.f);
+	EXPECT_EQ(run.hold.topups(), 1); // not again on the same reading
+	EXPECT_NEAR(run.plant.rotor_speed, 0.85f + PerchHold::TOPUP_STEP, 0.005f);
+	EXPECT_LT(run.thrust, 0.6f);
+	// a real opening over the offset still tops up, and ends when the reading is back at the offset
+	run.run(20.f + BUMP_TIME, BUMP);
+	run.run(40.f);
+	EXPECT_EQ(run.hold.topups(), 2);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_LT(run.plant.gap, 0.0005f);
+}
+
+TEST(CeilingPerchLogic, HoldEndsATopUpOnTheRotorsWhereTheyShowTheSeal)
+{
+	// The sensor's offset appears mid-perch (the estimate of the tilt, a warm sensor): the rotors, known by then
+	// to show the seal, end the top-up in a third of a second.
+	HoldRun run;
+	run.start(speedHold());
+	run.run(8.f);
+	ASSERT_GT(run.hold.unload(), PerchHold::PROBE_UNLOAD_MIN);
+	run.gap_offset = 0.006f;
+	run.run(8.2f);
+	ASSERT_TRUE(run.hold.topupActive());
+	run.run(9.f);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_EQ(run.topup_timeouts, 0);
+	run.run(30.f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldOpenLoopTopUpsAreCappedAndFade)
+{
+	// no telemetry and a sensor blind at contact: bumped again and again, the fixed thrust rises by no more than
+	// HOLD_STEP_MAX in all, and comes back when it is left alone
+	HoldRun run;
+	run.blind_gap = 0.025f;
+	PerchHold::Config config{};
+	config.hold = 0.8f;
+	config.speed_target = NAN;
+	run.start(config);
+	run.run(5.f, 0.f, false);
+
+	for (int i = 0; i < 6; i++) {
+		const float at = 5.f + 5.f * static_cast<float>(i);
+		run.run(at + BUMP_TIME, 2.f * BUMP, false);
+		run.run(at + 5.f, 0.f, false);
+	}
+
+	EXPECT_EQ(run.hold.topups(), 6);
+	EXPECT_LE(run.hold.holdStep(), PerchHold::HOLD_STEP_MAX);
+	EXPECT_GT(run.hold.holdStep(), PerchHold::HOLD_STEP_MAX - 0.02f);
+	EXPECT_EQ(run.detached, 0);
+	run.run(35.f + PerchHold::HOLD_STEP_MAX / PerchHold::HOLD_STEP_DECAY + 10.f, 0.f, false);
+	EXPECT_FLOAT_EQ(run.hold.holdStep(), 0.f);
+	EXPECT_NEAR(run.thrust, 0.8f, 1e-4f);
+}
+
+TEST(CeilingPerchLogic, HoldNeverUnderItsFloor)
+{
+	// a speed target that would take the thrust to a quarter of hover: never under the floor
+	HoldRun run;
+	PerchHold::Config config = speedHold(0.6f);
+	config.floor = 0.5f;
+	run.start(config);
+	float lowest = INFINITY;
+
+	for (float until = DT; until < 20.f; until += DT) {
+		run.run(until);
+		lowest = (run.thrust < lowest) ? run.thrust : lowest;
+	}
+
+	EXPECT_GE(lowest, 0.5f);
+	EXPECT_NEAR(run.thrust, 0.5f, 1e-4f);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldKeepsAThrustWhenItsSettingIsNotANumber)
+{
+	// the hold thrust not a number (a parameter that never loaded): never passed on, the thrust at contact stays
+	HoldRun run;
+	PerchHold::Config config{};
+	config.hold = NAN;
+	config.speed_target = NAN;
+	run.start(config);
+
+	for (float until = DT; until < 5.f; until += DT) {
+		run.run(until, 0.f, false);
+		ASSERT_TRUE(std::isfinite(run.thrust));
+	}
+
+	EXPECT_FLOAT_EQ(run.thrust, CONTACT_THRUST);
+	EXPECT_GT(run.invalid_events, 0);
+	EXPECT_EQ(run.detached, 0);
 }
 
 TEST(CeilingPerchLogic, HoldDoesNotProbeWithoutTheRotorsShowingTheSeal)
@@ -1550,6 +1711,197 @@ TEST(CeilingPerchLogic, AttachmentNotClearRisingToTheCeiling)
 	t = 0.f;
 	catchFor(unknown, t, 0.25f, 0.04f, 0.12f, -0.2f, false);
 	EXPECT_FALSE(unknown.attached());
+}
+
+namespace
+{
+float rotorsAt(float a, float b, float c, float d, bool driven = true)
+{
+	const EscReading escs[4] {{a, 0.f, true}, {b, 0.f, true}, {c, 0.f, true}, {d, 0.f, true}};
+	return rotorSpeed(escs, 4, driven);
+}
+} // namespace
+
+TEST(CeilingPerchLogic, RotorSpeedIsTheMedianOfTheEscs)
+{
+	EXPECT_FLOAT_EQ(rotorsAt(1000.f, 1010.f, 990.f, 1004.f), 1002.f);
+	// one ESC stuck high, or wild: the mean would be 1500
+	EXPECT_FLOAT_EQ(rotorsAt(1000.f, 1010.f, 990.f, 3000.f), 1000.f);
+	EXPECT_FLOAT_EQ(rotorsAt(1000.f, 20.f, 990.f, 1010.f), 1000.f);
+}
+
+TEST(CeilingPerchLogic, RotorSpeedWithoutAZeroWhileDriven)
+{
+	// a failed decode repeats the last value, which starts at zero: not a rotor at rest while the thrust is on
+	EXPECT_FLOAT_EQ(rotorsAt(1000.f, 0.f, 990.f, 1010.f), 1000.f);
+	EXPECT_FALSE(std::isfinite(rotorsAt(1000.f, 0.f, 0.f, 1010.f)));
+	EXPECT_FALSE(std::isfinite(rotorsAt(0.f, 0.f, 0.f, 0.f)));
+	// at rest they are all at zero, and that is their speed
+	EXPECT_FLOAT_EQ(rotorsAt(0.f, 0.f, 0.f, 0.f, false), 0.f);
+}
+
+TEST(CeilingPerchLogic, RotorSpeedByEachEscsOwnAge)
+{
+	EscReading escs[4] {{1000.f, 0.01f, true}, {1010.f, 0.02f, true}, {990.f, 0.5f, true}, {1004.f, 0.f, true}};
+	EXPECT_FLOAT_EQ(rotorSpeed(escs, 4, true), 1004.f); // one stale: the other three
+	escs[1].age = 0.2f;
+	EXPECT_FALSE(std::isfinite(rotorSpeed(escs, 4, true))); // two: none
+	escs[1].age = 0.02f;
+	escs[2].age = NAN;
+	EXPECT_FLOAT_EQ(rotorSpeed(escs, 4, true), 1004.f);
+	escs[2].age = 0.f;
+	escs[3].online = false;
+	EXPECT_FLOAT_EQ(rotorSpeed(escs, 4, true), 1000.f);
+	escs[0].speed = NAN;
+	EXPECT_FALSE(std::isfinite(rotorSpeed(escs, 4, true)));
+}
+
+TEST(CeilingPerchLogic, RotorSpeedNoneWhenTheEscsDisagree)
+{
+	EXPECT_FALSE(std::isfinite(rotorsAt(1000.f, 2000.f, 500.f, 3000.f)));
+	EXPECT_FALSE(std::isfinite(rotorsAt(1000.f, 1000.f, 2000.f, 2000.f)));
+	// two ESCs: both, and in agreement
+	const EscReading two[2] {{1000.f, 0.f, true}, {1040.f, 0.f, true}};
+	EXPECT_FLOAT_EQ(rotorSpeed(two, 2, true), 1020.f);
+	const EscReading apart[2] {{1000.f, 0.f, true}, {2000.f, 0.f, true}};
+	EXPECT_FALSE(std::isfinite(rotorSpeed(apart, 2, true)));
+	EXPECT_FALSE(std::isfinite(rotorSpeed(two, 0, true)));
+}
+
+TEST(CeilingPerchLogic, RotorSpeedGoesOnWhenAnEscDropsOut)
+{
+	// The rotors turn in two pairs, 6 % apart. Regression (flown): with one ESC gone the median stepped 3 %, the
+	// speed loop turned that into thrust and the seal monitor into a leak.
+	EscReading escs[4] {{2005.f, 0.f, true}, {1882.f, 0.f, true}, {2005.f, 0.f, true}, {1882.f, 0.f, true}};
+	RotorSpeed rotors;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
+	EXPECT_EQ(rotors.used(), 0b1111);
+	escs[1].online = false;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
+	EXPECT_EQ(rotors.used(), 0b1101);
+	EXPECT_NEAR(rotors.scale(), 1943.5f / 2005.f, 1e-5f);
+
+	// and follows the rotors from there
+	for (EscReading &esc : escs) {
+		esc.speed *= 0.9f;
+	}
+
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 0.9f * 1943.5f, 0.1f);
+	// the ESC back: no step either
+	escs[1].online = true;
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 0.9f * 1943.5f, 0.1f);
+	// a wild ESC leaves the median the same way
+	escs[0].speed *= 10.f;
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 0.9f * 1943.5f, 0.1f);
+	EXPECT_EQ(rotors.used(), 0b1110);
+	// started again, it is the median as it is
+	rotors.reset();
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 0.9f * 1882.f);
+}
+
+TEST(CeilingPerchLogic, RotorSpeedBridgesAFewCyclesAndMakesUpForLittle)
+{
+	EscReading escs[4] {{2000.f, 0.f, true}, {2000.f, 0.f, true}, {2000.f, 0.f, true}, {2000.f, 0.f, true}};
+	RotorSpeed rotors;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2000.f);
+	// the ESCs apart for a few cycles (the thrust stepping): the last speed stays
+	escs[0].speed = 3000.f;
+	escs[1].speed = 1000.f;
+	float t = 0.f;
+
+	for (; t < RotorSpeed::BRIDGE_TIME - 0.5f * DT; t += DT) {
+		EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2000.f);
+	}
+
+	// longer: there is none
+	rotors.update(escs, 4, true, DT);
+	EXPECT_FALSE(std::isfinite(rotors.update(escs, 4, true, DT)));
+	// back, with nothing to go on from: the median as it is
+	escs[0].speed = 2000.f;
+	escs[1].speed = 2000.f;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2000.f);
+	// a change of ESCs that moves the median by a third is not made up for in full
+	escs[0].speed = 3000.f;
+	escs[1].speed = 3000.f;
+	escs[2].speed = 3000.f;
+	escs[3].online = false;
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 3000.f * (1.f - RotorSpeed::SCALE_LIMIT), 0.1f);
+}
+
+namespace
+{
+SpeedReference referenceOf(int samples, float speed, float thrust, float wobble = 0.f)
+{
+	SpeedReference reference;
+
+	for (int i = 0; i < samples; i++) {
+		reference.add(speed * (1.f + ((i % 2) ? wobble : -wobble)), thrust);
+	}
+
+	return reference;
+}
+} // namespace
+
+TEST(CeilingPerchLogic, SpeedReferenceWantsEnoughSteadySamples)
+{
+	// regression: one sample of the climb was taken as the reference
+	EXPECT_FALSE(referenceOf(1, 1950.f, 0.19f).valid());
+	EXPECT_FALSE(referenceOf(49, 1950.f, 0.19f).valid());
+	const SpeedReference steady = referenceOf(50, 1950.f, 0.19f, 0.02f);
+	EXPECT_TRUE(steady.valid());
+	EXPECT_NEAR(steady.speed(), 1950.f, 1.f);
+	EXPECT_NEAR(steady.thrust(), 0.19f, 1e-5f);
+	// a speed that wandered is no reference
+	const SpeedReference wandering = referenceOf(200, 1950.f, 0.19f, 0.2f);
+	EXPECT_TRUE(wandering.enough());
+	EXPECT_FALSE(wandering.valid());
+	EXPECT_FALSE(std::isfinite(wandering.speed()));
+	// samples without a speed do not count
+	SpeedReference none;
+
+	for (int i = 0; i < 100; i++) {
+		none.add(NAN, 0.19f);
+		none.add(0.f, 0.19f);
+	}
+
+	EXPECT_EQ(none.count(), 0);
+}
+
+TEST(CeilingPerchLogic, SpeedReferenceFromTheClimbElseTheHover)
+{
+	const SpeedReference climb = referenceOf(200, 1954.f, 0.189f);
+	const SpeedReference hover = referenceOf(300, 1949.f, 0.187f);
+	const SpeedReference short_climb = referenceOf(4, 1971.f, 0.192f);
+	const SpeedReference nothing;
+
+	EXPECT_TRUE(chooseSpeedReference(climb, hover).source == SpeedReferenceSource::Climb);
+	EXPECT_FLOAT_EQ(chooseSpeedReference(climb, hover).speed, climb.speed());
+	EXPECT_TRUE(chooseSpeedReference(climb, nothing).source == SpeedReferenceSource::Climb);
+
+	// regression: a climb that ended at once left no reference, and every closed-loop feature off, with the
+	// take-off hover just flown
+	const SpeedReferenceChoice from_hover = chooseSpeedReference(short_climb, hover);
+	EXPECT_TRUE(from_hover.source == SpeedReferenceSource::Hover);
+	EXPECT_FLOAT_EQ(from_hover.speed, hover.speed());
+	EXPECT_FLOAT_EQ(from_hover.thrust, hover.thrust());
+}
+
+TEST(CeilingPerchLogic, SpeedReferenceSaysWhyThereIsNone)
+{
+	const SpeedReference hover = referenceOf(300, 1949.f, 0.187f);
+	const SpeedReference short_climb = referenceOf(4, 1971.f, 0.192f);
+	const SpeedReference nothing;
+	// 1.3 times the hover's speed on 1.01 times its thrust: not what the thrust implies
+	const SpeedReference wrong = referenceOf(200, 2534.f, 0.189f);
+	const SpeedReference wandering = referenceOf(200, 1950.f, 0.19f, 0.2f);
+
+	EXPECT_TRUE(chooseSpeedReference(nothing, nothing).source == SpeedReferenceSource::NoTelemetry);
+	EXPECT_TRUE(chooseSpeedReference(short_climb, nothing).source == SpeedReferenceSource::TooShort);
+	EXPECT_TRUE(chooseSpeedReference(wandering, nothing).source == SpeedReferenceSource::Unsteady);
+	const SpeedReferenceChoice disagree = chooseSpeedReference(wrong, hover);
+	EXPECT_TRUE(disagree.source == SpeedReferenceSource::Disagree);
+	EXPECT_FALSE(std::isfinite(disagree.speed));
+	EXPECT_FALSE(std::isfinite(chooseSpeedReference(nothing, nothing).speed));
 }
 
 TEST(CeilingPerchLogic, HandBackTakenWhenTheSourceSends)

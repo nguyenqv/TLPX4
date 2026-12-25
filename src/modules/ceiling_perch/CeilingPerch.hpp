@@ -209,8 +209,9 @@ private:
 	bool _battery_low{false};         ///< at PERCH_BAT_RES or critical
 	bool _local_position_invalid{false}; ///< commander finds the horizontal position too uncertain for position modes
 	bool _manual_control_lost{true};  ///< commander has no manual control
-	float _rotor_speed{NAN};          ///< mean ESC rotor speed (ESC telemetry units), NaN without fresh telemetry
-	hrt_abstime _esc_timestamp{0};
+	esc_status_s _esc_status{};       ///< the latest: each ESC's speed ages by its own time stamp
+	ceiling_perch::RotorSpeed _rotor_speed_tracker{}; ///< their median, continuous when an ESC drops out of it
+	float _rotor_speed{NAN};          ///< the rotors' speed from it (ESC telemetry units), NaN without one
 	hrt_abstime _last_run{0};
 
 	// upward distance sensor
@@ -284,9 +285,10 @@ private:
 	int _takeoff_thrust_count{0};
 	float _climb_thrust_sum{0.f};     ///< collective thrusts in the steady climb
 	int _climb_thrust_count{0};
-	float _climb_speed_sum{0.f};      ///< rotor speeds in the steady climb
-	int _climb_speed_count{0};
-	float _speed_reference{NAN};      ///< mean rotor speed in the climb: the speed the hold is a fraction of
+	ceiling_perch::SpeedReference _climb_reference{}; ///< the rotors' speed in the steady climb
+	ceiling_perch::SpeedReference _hover_reference{}; ///< and settled in the take-off hover
+	float _speed_reference{NAN};      ///< rotor speed the hold is a fraction of: the climb's, else the take-off hover's
+	bool _thrust_invalid_reported{false};
 	float _contact_time{NAN};         ///< [s] perch time of contact
 	float _down_speed_release{NAN};   ///< [m/s] downward speed estimate when the release began
 	float _hover_thrust{NAN};         ///< hover thrust measured in the brake

@@ -145,7 +145,7 @@ parameters:
     PERCH_SPD_HOLD:
       description:
         short: Rotor speed on the ceiling
-        long: Mean rotor speed held while perched, as a fraction of the mean measured in the climb, from ESC speed telemetry, so the hold does not sag with the battery voltage. Without ESC telemetry the thrust is held open-loop; losing it while perched holds the last thrust. Set to 0 to hold PERCH_HOLD_FRAC open-loop.
+        long: Rotor speed held while perched (the median of the ESCs' speed telemetry), as a fraction of the speed measured in the steady climb, else in the take-off hover, so the hold does not sag with the battery voltage. Without a measured speed the thrust is held open-loop; losing the telemetry while perched holds the last thrust, and the loop takes over from it when it is back. Never held under PERCH_REL_FRAC + 0.03. Set to 0 to hold PERCH_HOLD_FRAC open-loop.
       type: float
       default: 0.85
       min: 0.0
@@ -156,7 +156,7 @@ parameters:
     PERCH_TOPUP_GAP:
       description:
         short: Gap that triggers a thrust top-up
-        long: While perched, a gap above this (or a downward speed above 0.1 m/s) raises the thrust to the thrust at contact until the gap closes, and raises the hold by 0.02 of the climb's rotor speed (0.03 of hover open-loop). Keep it below the 10 mm gap that calls the vehicle detached. Set to 0 to disable.
+        long: While perched, a gap above this (or a downward speed above 0.1 m/s) raises the thrust to the thrust at contact until the gap closes, the rotors turn as fast as at contact, or 2 s have passed, and raises the hold by 0.02 of the climb's rotor speed (open-loop 0.03 of hover, 0.1 in all, fading over minutes). A gap still read when a top-up ends is taken as the sensor's offset. Keep it below the 10 mm gap that calls the vehicle detached. Set to 0 to disable.
       type: float
       default: 0.005
       min: 0.0

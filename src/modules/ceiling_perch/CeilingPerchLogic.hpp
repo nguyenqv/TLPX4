@@ -222,6 +222,315 @@ private:
 };
 
 /**
+ * One ESC's speed telemetry.
+ */
+struct EscReading {
+	float speed{NAN};   ///< rotor speed (ESC telemetry units), without its sign
+	float age{NAN};     ///< [s] since the ESC reported it, by its own time stamp
+	bool online{false};
+};
+
+/**
+ * Median of a few values, which it sorts in place.
+ *
+ * @param values the values, at least one
+ * @param size how many
+ */
+inline float medianOf(float values[], int size)
+{
+	for (int i = 1; i < size; i++) { // insertion sort: a handful
+		const float x = values[i];
+		int j = i;
+
+		for (; (j > 0) && (values[j - 1] > x); j--) {
+			values[j] = values[j - 1];
+		}
+
+		values[j] = x;
+	}
+
+	return (size % 2) ? values[size / 2] : 0.5f * (values[size / 2 - 1] + values[size / 2]);
+}
+
+/**
+ * The rotors' speed from the ESCs' telemetry, at one moment.
+ *
+ * The median of the ESCs that are online, fresh by their own time stamps and,
+ * with the rotors driven, not at zero (a failed decode repeats the last value,
+ * which starts at zero), and that lie within band of that median. One ESC may
+ * be missing or off the others: with more, there is no speed. A mean would
+ * follow one stuck or wild ESC.
+ *
+ * @param escs the ESCs' readings
+ * @param count how many
+ * @param driven whether the rotors are driven (thrust above idle)
+ * @param timeout [s] a reading older than this is stale
+ * @param band fraction of the median within which the ESCs agree
+ * @param used set to the ESCs the speed is taken from, one bit each (0 without a speed)
+ * @return rotor speed (the readings' units); NaN without one
+ */
+inline float rotorSpeed(const EscReading *escs, int count, bool driven, float timeout = 0.1f, float band = 0.25f,
+			uint8_t *used = nullptr)
+{
+	static constexpr int MAX = 8;
+	float values[MAX];
+	float sorted[MAX];
+	int index[MAX];
+	int n = 0;
+
+	if (used != nullptr) {
+		*used = 0;
+	}
+
+	if (count > MAX) {
+		count = MAX;
+	}
+
+	for (int i = 0; i < count; i++) {
+		const EscReading &esc = escs[i];
+
+		if (esc.online && std::isfinite(esc.speed) && (esc.speed >= 0.f) && (esc.age <= timeout)
+		    && (!driven || (esc.speed > 0.f))) {
+			values[n] = esc.speed;
+			sorted[n] = esc.speed;
+			index[n] = i;
+			n++;
+		}
+	}
+
+	// all but one, and with two or three all of two
+	const int most = (count < 2) ? count : 2;
+	const int required = (count - 1 > most) ? count - 1 : most;
+
+	if ((n == 0) || (n < required)) {
+		return NAN;
+	}
+
+	const float middle = medianOf(sorted, n);
+	uint8_t mask = 0;
+	int agreeing = 0;
+
+	for (int i = 0; i < n; i++) {
+		if (std::fabs(values[i] - middle) <= band * middle) {
+			sorted[agreeing++] = values[i];
+			mask |= static_cast<uint8_t>(1u << index[i]);
+		}
+	}
+
+	if (agreeing < required) {
+		return NAN;
+	}
+
+	if (used != nullptr) {
+		*used = mask;
+	}
+
+	return medianOf(sorted, agreeing);
+}
+
+/**
+ * The rotors' speed from the ESCs' telemetry, over time.
+ *
+ * The rotors do not all turn at one speed (the centre of mass is off the
+ * centre of thrust), so the median steps when an ESC drops out of it or comes
+ * back: a few percent, which a loop holding that speed turns into thrust, and
+ * a seal monitor into a leak. The speed goes on from where it was instead,
+ * rescaled, by SCALE_LIMIT at most. A gap of a few cycles (the ESCs apart
+ * while the thrust steps) is bridged with the last speed.
+ */
+class RotorSpeed
+{
+public:
+	static constexpr float SCALE_LIMIT = 0.15f; ///< the most a change of ESCs is made up for
+	static constexpr float BAND = 0.25f;        ///< the ESCs agree within this of their median
+	static constexpr float BRIDGE_TIME = 0.05f; ///< [s] without a speed before there is none
+
+	void reset()
+	{
+		_scale = 1.f;
+		_used = 0;
+		_last = NAN;
+		_quiet = 0.f;
+	}
+
+	/**
+	 * @param escs the ESCs' readings
+	 * @param count how many
+	 * @param driven whether the rotors are driven (thrust above idle)
+	 * @param dt [s] since the last call
+	 * @param timeout [s] a reading older than this is stale
+	 * @return rotor speed (the readings' units); NaN without one
+	 */
+	float update(const EscReading *escs, int count, bool driven, float dt, float timeout = 0.1f)
+	{
+		uint8_t used = 0;
+		const float raw = rotorSpeed(escs, count, driven, timeout, BAND, &used);
+
+		if (!std::isfinite(raw)) {
+			_quiet += (dt > 0.f) ? dt : 0.f;
+
+			if (_quiet > BRIDGE_TIME) {
+				_last = NAN;
+			}
+
+			return _last;
+		}
+
+		_quiet = 0.f;
+
+		if (std::isfinite(_last) && (used != _used) && (raw > 0.f) && (_last > 0.f)) {
+			_scale = clamp(_last / raw, 1.f - SCALE_LIMIT, 1.f + SCALE_LIMIT);
+		}
+
+		_used = used;
+		_last = raw * _scale;
+		return _last;
+	}
+
+	/** The ESCs the speed is taken from, one bit each. */
+	uint8_t used() const { return _used; }
+
+	/** What the ESCs' median is multiplied by. */
+	float scale() const { return _scale; }
+
+private:
+	float _scale{1.f};
+	uint8_t _used{0};
+	float _last{NAN};
+	float _quiet{0.f};
+};
+
+/**
+ * A rotor speed to hold the ceiling by, and the thrust it was measured on.
+ *
+ * The mean of the rotors' speed over steady flight (a climb at constant
+ * speed, a hover): of enough samples, that stayed close to their mean. One
+ * sample, or a speed that wandered, is no reference.
+ */
+class SpeedReference
+{
+public:
+	struct Config {
+		int min_samples{50};     ///< 0.5 s at the module's rate
+		float variation{0.08f};  ///< standard deviation over mean above which the speed was not steady
+	};
+
+	SpeedReference() = default;
+	explicit SpeedReference(const Config &config) : _config(config) {}
+
+	void reset()
+	{
+		_count = 0;
+		_speed_sum = 0.;
+		_speed_square_sum = 0.;
+		_thrust_sum = 0.;
+	}
+
+	/**
+	 * @param speed rotor speed; NaN without telemetry (not counted)
+	 * @param thrust collective thrust it turns on
+	 */
+	void add(float speed, float thrust)
+	{
+		if (std::isfinite(speed) && (speed > 0.f) && std::isfinite(thrust) && (thrust > 0.f)) {
+			_count++;
+			_speed_sum += static_cast<double>(speed);
+			_speed_square_sum += static_cast<double>(speed) * static_cast<double>(speed);
+			_thrust_sum += static_cast<double>(thrust);
+		}
+	}
+
+	int count() const { return _count; }
+	bool enough() const { return _count >= _config.min_samples; }
+
+	bool steady() const
+	{
+		if (_count < 2) {
+			return false;
+		}
+
+		const double mean = _speed_sum / _count;
+		const double variance = _speed_square_sum / _count - mean * mean;
+		return (mean > 0.) && (variance <= static_cast<double>(_config.variation * _config.variation) * mean * mean);
+	}
+
+	bool valid() const { return enough() && steady(); }
+
+	/** Mean rotor speed; NaN when not valid. */
+	float speed() const { return valid() ? static_cast<float>(_speed_sum / _count) : NAN; }
+
+	/** Mean thrust the rotors turned at that speed on; NaN when not valid. */
+	float thrust() const { return valid() ? static_cast<float>(_thrust_sum / _count) : NAN; }
+
+private:
+	Config _config{};
+	int _count{0};
+	double _speed_sum{0.};
+	double _speed_square_sum{0.};
+	double _thrust_sum{0.};
+};
+
+/** Where the hold's rotor speed reference came from, or why there is none. */
+enum class SpeedReferenceSource : uint8_t {
+	Climb,        ///< the steady climb
+	Hover,        ///< the take-off hover: the climb was too short
+	NoTelemetry,  ///< no rotor speed came, in either
+	TooShort,     ///< too few samples: a short climb and no take-off hover
+	Unsteady,     ///< the rotors' speed wandered
+	Disagree,     ///< the climb's and the hover's do not fit each other
+};
+
+struct SpeedReferenceChoice {
+	float speed{NAN};   ///< NaN: none
+	float thrust{NAN};  ///< collective thrust the rotors turned at that speed on
+	SpeedReferenceSource source{SpeedReferenceSource::NoTelemetry};
+};
+
+/**
+ * The rotor speed reference for a perch: the climb's, else the take-off hover's.
+ *
+ * In free air thrust goes with the square of rotor speed. With both measured,
+ * the two must fit that within band: a reference that does not is not what the
+ * thrust implies, and neither is used.
+ */
+inline SpeedReferenceChoice chooseSpeedReference(const SpeedReference &climb, const SpeedReference &hover,
+		float band = 0.1f)
+{
+	SpeedReferenceChoice choice{};
+
+	if (climb.valid() && hover.valid()) {
+		const float fit = (climb.speed() / hover.speed()) / std::sqrt(climb.thrust() / hover.thrust());
+
+		if (!(std::fabs(fit - 1.f) <= band)) {
+			choice.source = SpeedReferenceSource::Disagree;
+			return choice;
+		}
+	}
+
+	if (climb.valid()) {
+		choice.speed = climb.speed();
+		choice.thrust = climb.thrust();
+		choice.source = SpeedReferenceSource::Climb;
+
+	} else if (hover.valid()) {
+		choice.speed = hover.speed();
+		choice.thrust = hover.thrust();
+		choice.source = SpeedReferenceSource::Hover;
+
+	} else if ((climb.count() == 0) && (hover.count() == 0)) {
+		choice.source = SpeedReferenceSource::NoTelemetry;
+
+	} else if (climb.enough() || hover.enough()) {
+		choice.source = SpeedReferenceSource::Unsteady;
+
+	} else {
+		choice.source = SpeedReferenceSource::TooShort;
+	}
+
+	return choice;
+}
+
+/**
  * Something above stopping the climb: a climb commanded, the vehicle not
  * climbing and the thrust well above hover, for a while.
  */
@@ -679,14 +988,19 @@ private:
  * target: with ESC speed telemetry a mean rotor speed, held by a PI loop with
  * the hold thrust as feed-forward so that the hold does not sag with the
  * battery; without, the hold thrust itself. Losing the telemetry later holds
- * the last thrust. The gap opening, the vehicle moving down or the seal leaking
- * (the rotors slowing below the held speed, see SealMonitor) tops the thrust up
- * to the thrust at contact until the gap reads closed again, and raises the
- * hold, to which the thrust then eases back as after contact. Optionally the
- * held speed is then probed down to the lowest that holds (see SpeedProbe),
- * paused while a top-up is on. It also measures how much faster the rotors
- * turn sealed than on the same thrust in free air (the unloading), and calls a
- * detachment (see DetachDetector).
+ * the last thrust, and the loop takes over again from that thrust when it is
+ * back. The gap opening, the vehicle moving down or the seal leaking (the
+ * rotors slowing below the held speed, see SealMonitor) tops the thrust up to
+ * the thrust at contact, and raises the hold, to which the thrust then eases
+ * back as after contact. A top-up ends when the gap reads closed again, when
+ * the rotors turn as fast as at contact (where their speed shows the seal),
+ * or after TOPUP_MAX_TIME; a gap still read then is taken as the sensor's
+ * offset, and does not start the next one. Optionally the held speed is
+ * probed down to the lowest that holds (see SpeedProbe), paused while a top-up
+ * is on or the telemetry is missing. It also measures how much faster the
+ * rotors turn sealed than on the same thrust in free air (the unloading), and
+ * calls a detachment (see DetachDetector). The thrust is never under floor,
+ * and never not a number: a hold that drops the vehicle is no hold.
  */
 class PerchHold
 {
@@ -699,7 +1013,8 @@ public:
 		bool probe{false};         ///< probe for the lowest holding rotor speed
 		float probe_margin{0.04f}; ///< see SpeedProbe
 		float probe_min{0.6f};     ///< see SpeedProbe
-		float climb_thrust{1.f};   ///< mean thrust in the climb [hover fractions], for the unloading; NaN when unknown
+		float climb_thrust{1.f};   ///< thrust the speed reference was measured on [hover fractions], for the unloading; NaN when unknown
+		float floor{0.3f};         ///< thrust never held under [hover fractions]: above the thrust that lets go
 	};
 
 	struct Input {
@@ -723,6 +1038,9 @@ public:
 		EVENT_DETACHED = 1 << 7,    ///< came off the ceiling
 		EVENT_SPEED_LOST = 1 << 8,  ///< ESC telemetry lost: holding the last thrust
 		EVENT_PROBE_REFUSED = 1 << 9, ///< no probe: the rotors' speed does not show the seal
+		EVENT_TOPUP_TIMEOUT = 1 << 10, ///< the top-up ended by time, not seen sealed
+		EVENT_THRUST_INVALID = 1 << 11, ///< the hold came out not a number: the last thrust that held is kept
+		EVENT_SPEED_BACK = 1 << 12, ///< ESC telemetry back: the loop takes over from the thrust held
 	};
 
 	// Speed loop. Thrust goes with the square of rotor speed, so in hover fractions it rises twice as fast as the
@@ -743,7 +1061,11 @@ public:
 	static constexpr float RESEAL_GAP = 0.002f;       ///< [m] gap read as sealed again
 	static constexpr float RESEAL_TIME = 0.3f;        ///< [s] sealed before the top-up ends
 	static constexpr float RESEAL_SPEED_DROP = 0.025f; ///< rotors this close to their speed at contact: sealed
-	static constexpr float RESEAL_BLIND_TIME = 2.f;   ///< [s] a top-up with neither a gap nor a rotor speed to go by
+	// A top-up that has not shown the seal back by now will not: it ends, and what is left is the detach check. A
+	// permanent one keeps the thrust at contact's, the seal monitor and the probe waiting and the detach gap wide.
+	static constexpr float TOPUP_MAX_TIME = 2.f;      ///< [s]
+	static constexpr float HOLD_STEP_MAX = 0.1f;      ///< [hover fractions] the most the open-loop top-ups add in all
+	static constexpr float HOLD_STEP_DECAY = 0.0005f; ///< [hover fractions per second] they fade: a step lasts a minute
 	static constexpr float DETACH_GAP = 0.01f;        ///< [m] gap that means the top has left the ceiling
 	// While a top-up pulls the vehicle back the gap (read late, at the sensor's rate) can pass DETACH_GAP on a slip
 	// it recovers; beyond this the ceiling's pull is spent
@@ -792,6 +1114,8 @@ public:
 		_leak_active = false;
 		_seal_leaks = 0;
 		_gap_high_since = NAN;
+		_gap_baseline = 0.f;
+		_loop_active = false;
 		_unload_sum = 0.f;
 		_unload_count = 0;
 		_unload = NAN;
@@ -839,7 +1163,25 @@ public:
 		float hold;
 
 		if (closed_loop && speed_valid) {
+			// The loop taking over from a thrust it did not set (telemetry back after a dropout): from that thrust
+			// and the rotors' speed now, as after a top-up. Its integrator stood still meanwhile and what it
+			// carries has moved; the target may have, too.
+			if (!_loop_active && std::isfinite(_last_thrust)) {
+				_ramp_start = t;
+				_ramp_speed = in.speed;
+				_target = in.speed;
+				_integrator = clamp(_last_thrust - _config.hold, -INTEGRATOR_LIMIT, INTEGRATOR_LIMIT);
+
+				if (_speed_lost) {
+					_events |= EVENT_SPEED_BACK;
+				}
+			}
+
 			const float error = _target - in.speed;
+
+			if (!std::isfinite(_integrator)) {
+				_integrator = 0.f;
+			}
 
 			if (!_topup_active) { // the top-up overrides the thrust: do not wind up meanwhile
 				_integrator = clamp(_integrator + SPEED_KI * error * dt, -INTEGRATOR_LIMIT, INTEGRATOR_LIMIT);
@@ -863,8 +1205,15 @@ public:
 			hold = _thrust_contact + (_config.hold - _thrust_contact) * ease(t / RAMP_TIME);
 
 		} else {
+			// open loop: the steps the top-ups added fade, so that a noisy gap does not ratchet the hold up for good
+			if (!_topup_active && (_hold_step > 0.f)) {
+				_hold_step = (_hold_step > HOLD_STEP_DECAY * dt) ? _hold_step - HOLD_STEP_DECAY * dt : 0.f;
+			}
+
 			hold = _config.hold + _hold_step;
 		}
+
+		_loop_active = closed_loop && speed_valid;
 
 		// back from a release that did not let go: ease from its thrust
 		if (std::isfinite(_resume_time)) {
@@ -916,7 +1265,9 @@ public:
 		// the gap beginning to open, the vehicle moving down, or the seal leaking: top up to the thrust at contact
 		// until it seals again, and hold faster
 		const float topup_gap = _config.topup_gap;
-		const bool gap_high = (topup_gap > 0.f) && in.gap_valid && std::isfinite(in.gap) && (in.gap > topup_gap);
+		// over what the sensor reads sealed, where a top-up has shown that (its offset)
+		const bool gap_high = (topup_gap > 0.f) && in.gap_valid && std::isfinite(in.gap)
+				      && (in.gap - _gap_baseline > topup_gap);
 
 		if (!gap_high) {
 			_gap_high_since = NAN;
@@ -951,12 +1302,12 @@ public:
 				_speed_target = (_speed_target + TOPUP_STEP < 1.f) ? _speed_target + TOPUP_STEP : 1.f;
 
 			} else {
-				_hold_step += TOPUP_STEP_THRUST;
+				_hold_step = (_hold_step + TOPUP_STEP_THRUST < HOLD_STEP_MAX) ? _hold_step + TOPUP_STEP_THRUST : HOLD_STEP_MAX;
 			}
 
 			_events |= gap_opening ? EVENT_TOPUP_GAP : EVENT_TOPUP_LEAK;
 
-		} else if (closed_loop && !_topup_active) {
+		} else if (closed_loop && !_topup_active && speed_valid) {
 			const bool was_probing = _speed_probe.probing();
 			_speed_target = _speed_probe.update(t, _speed_target, false);
 
@@ -968,37 +1319,32 @@ public:
 			}
 
 		} else {
-			// the probe waits while a top-up overrides the thrust
+			// the probe waits while a top-up overrides the thrust, and without the rotors' speed: it would lower a
+			// target nothing is held to, with no seal monitor to stop it
 			_speed_probe.hold(t);
 		}
 
 		bool resealed = false;
 
 		if (_topup_active) {
-			bool sealed;
+			const bool gap_read = in.gap_valid && std::isfinite(in.gap);
+			const bool closed = gap_read && (in.gap - _gap_baseline < RESEAL_GAP);
+			// Sealed, the rotors turn on the top-up's thrust as fast as they did at contact; open, they are loaded
+			// and slower. Where their speed shows the seal at all (the unloading measured), it shows it back when
+			// the sensor cannot: no reading this close, or a gap read that is not there (PERCH_TOP_OFF a few
+			// millimetres off).
+			const float drop = (_config.seal_drop > 0.f) ? _config.seal_drop : RESEAL_SPEED_DROP;
+			const bool rotors_sealed = speed_valid && std::isfinite(_speed_contact) && (_unload >= PROBE_UNLOAD_MIN)
+						   && (in.speed > _speed_contact - drop);
+			bool ended = false;
 
-			if (in.gap_valid && std::isfinite(in.gap)) {
-				sealed = in.gap < RESEAL_GAP;
-
-			} else if (speed_valid && std::isfinite(_speed_contact)) {
-				// no reading (a sensor with a minimum range above its height under the top): sealed, the rotors turn
-				// on the top-up's thrust as fast as they did at contact; open, they are loaded and slower
-				const float drop = (_config.seal_drop > 0.f) ? _config.seal_drop : RESEAL_SPEED_DROP;
-				sealed = in.speed > _speed_contact - drop;
-
-			} else {
-				// neither: up there still after the longest a top-up takes to pull the top back on
-				sealed = t - _topup_since > RESEAL_BLIND_TIME;
-			}
-
-			if (sealed) {
+			if (closed || rotors_sealed) {
 				if (!std::isfinite(_reseal_since)) {
 					_reseal_since = t;
 				}
 
 				if (t - _reseal_since > RESEAL_TIME) {
-					_topup_active = false;
-					resealed = true;
+					ended = true;
 					_events |= EVENT_RESEALED;
 				}
 
@@ -1006,10 +1352,35 @@ public:
 				_reseal_since = NAN;
 			}
 
+			if (!ended && (t - _topup_since > TOPUP_MAX_TIME)) {
+				ended = true;
+				_events |= EVENT_TOPUP_TIMEOUT;
+			}
+
+			if (ended) {
+				_topup_active = false;
+				resealed = true;
+
+				// a gap still read with the top-up over is the sensor's offset, not an opening: the next top-up
+				// starts over it
+				if (gap_read && !closed && (in.gap > _gap_baseline)) {
+					_gap_baseline = in.gap;
+				}
+			}
+
 			hold = (hold > _thrust_contact) ? hold : _thrust_contact;
 		}
 
-		const float thrust = clamp(hold, THRUST_MIN, THRUST_MAX);
+		const float floor = (_config.floor > THRUST_MIN) ? ((_config.floor < THRUST_MAX) ? _config.floor : THRUST_MAX)
+				    : THRUST_MIN;
+		float thrust = clamp(hold, floor, THRUST_MAX);
+
+		if (!std::isfinite(thrust)) {
+			// never zero and never not a number on the ceiling: the thrust that held last, else contact's
+			thrust = std::isfinite(_last_thrust) ? _last_thrust : _thrust_contact;
+			_integrator = 0.f;
+			_events |= EVENT_THRUST_INVALID;
+		}
 
 		if (!_topup_active) {
 			_last_thrust = thrust;
@@ -1067,6 +1438,12 @@ public:
 	/** Thrust that held last outside a top-up [hover fractions]. */
 	float lastThrust() const { return _last_thrust; }
 
+	/** [m] gap the upward sensor reads sealed, where a top-up has shown that; 0 otherwise. */
+	float gapBaseline() const { return _gap_baseline; }
+
+	/** [hover fractions] what the open-loop top-ups add now. */
+	float holdStep() const { return _hold_step; }
+
 	SpeedProbe::State probeState() const { return _speed_probe.state(); }
 	float probeFound() const { return _speed_probe.found(); }
 
@@ -1095,6 +1472,8 @@ private:
 	bool _leak_active{false};
 	uint16_t _seal_leaks{0};
 	float _gap_high_since{NAN};
+	float _gap_baseline{0.f}; ///< [m] gap the sensor reads sealed
+	bool _loop_active{false}; ///< the speed loop set the thrust at the last update
 	float _unload_sum{0.f};
 	int _unload_count{0};
 	float _unload{NAN};
