@@ -52,9 +52,13 @@ private:
 	/**
 	 * Whether optical flow says the vehicle moves while a contact is said to hold it. Against a horizontal
 	 * velocity held at zero, flow that sees the floor go by leaves an innovation that does not average out, or,
-	 * faster, is rejected sample after sample.
+	 * faster, is rejected sample after sample. Only samples the flow source fuses count (one of poor quality,
+	 * or from out of the sensor's range, is rejected for what it is), and flow that has stopped saying anything
+	 * contradicts nothing.
+	 *
+	 * @param time_us the EKF's delayed time
 	 */
-	bool flowContradictsTheHold(Ekf &ekf);
+	bool flowContradictsTheHold(Ekf &ekf, uint64_t time_us);
 
 	static constexpr int kFlowRejectsContradict = 3;    ///< rejected flow samples in a row: the hold is wrong
 	static constexpr int kFlowFilterSamples = 30;       ///< samples the flow innovation is averaged over
@@ -62,10 +66,12 @@ private:
 	static constexpr float kFlowContradictLevel = 0.6f; ///< averaged innovation above which the vehicle moves
 	static constexpr float kFlowAgreeLevel = 0.3f;      ///< and under which it is still
 	static constexpr int kFlowSamplesAgree = 20;        ///< still for this many samples: held after all
+	static constexpr uint64_t kFlowQuietUs = 1'000'000; ///< without a sample that counts: flow says nothing
 
 	uint64_t _time_last_fuse{0}; ///< last time of zero velocity update (uSec)
 
 	uint64_t _flow_sample_seen{0}; ///< time of the last optical flow sample looked at
+	uint64_t _flow_time_counted{0}; ///< EKF time of the last one that counted
 	float _flow_innovation[2] {};  ///< the flow innovation, averaged
 	int _flow_rejected{0};
 	int _flow_still{0};

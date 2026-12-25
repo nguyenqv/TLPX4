@@ -95,6 +95,10 @@ public:
 
 	bool isFusing(const Ekf &ekf) const;
 
+	// whether the last sample was one this source fuses: the source active, the sample's quality and size good, the
+	// sensor in range. Its innovation is worked out either way.
+	bool sampleUsable() const { return _sample_usable; }
+
 	void stop();
 
 #if defined(MODULE_NAME)
@@ -165,6 +169,7 @@ private:
 	float _max_distance{10.f};	///< maximum distance that the optical flow sensor can operate at (m)
 
 	bool _active{false};
+	bool _sample_usable{false};
 	bool _terrain{false};
 
 	uint8_t _slot{0};

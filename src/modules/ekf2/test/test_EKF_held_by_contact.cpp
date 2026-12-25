@@ -240,6 +240,50 @@ TEST_F(EkfHeldByContactTest, notHeldAgainstOpticalFlow)
 	EXPECT_LT(_ekf->getVelocity().xy().norm(), 0.02f);
 }
 
+TEST_F(EkfHeldByContactTest, heldThroughFlowTheEkfDoesNotUse)
+{
+	// GIVEN: held, and flow samples that disagree wildly but are of no quality (the floor too dark or too far
+	// from the ceiling): the EKF does not fuse them
+	_ekf->set_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	ASSERT_TRUE(_ekf->control_status_flags().held_by_contact);
+	flowSample poor = _sensor_simulator._flow.dataAtRest();
+	poor.flow_rate = Vector2f(0.f, 2.f);
+	poor.quality = 0;
+	_sensor_simulator._flow.setData(poor);
+
+	// WHEN: for three seconds
+	_sensor_simulator.runSeconds(3);
+
+	// THEN: the hold stays. Regression: their innovations are worked out and "rejected" like any sample's, and
+	// three in a row dropped the hold, on the floor the hold is there for.
+	EXPECT_TRUE(_ekf->control_status_flags().held_by_contact);
+	EXPECT_LT(_ekf->getVelocity().xy().norm(), 0.05f);
+}
+
+TEST_F(EkfHeldByContactTest, heldAgainWhenFlowThatContradictedGoesQuiet)
+{
+	// GIVEN: the hold dropped against flow that saw the floor go by
+	_ekf->set_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	flowSample moving = _sensor_simulator._flow.dataAtRest();
+	moving.flow_rate = Vector2f(0.f, 0.5f / 3.f);
+	_sensor_simulator._flow.setData(moving);
+	_sensor_simulator.runSeconds(3);
+	ASSERT_FALSE(_ekf->control_status_flags().held_by_contact);
+
+	// WHEN: flow stops
+	_sensor_simulator.stopFlow();
+	_sensor_simulator.runSeconds(3);
+
+	// THEN: the hold is taken up again. Regression: only flow could take a contradiction back, so with flow gone
+	// it stood for the rest of the perch, and the estimate ran out of aiding.
+	EXPECT_TRUE(_ekf->control_status_flags().held_by_contact);
+	_sensor_simulator.runSeconds(10);
+	EXPECT_TRUE(_ekf->control_status_flags().held_by_contact);
+	EXPECT_TRUE(_ekf->isLocalHorizontalPositionValid());
+}
+
 TEST_F(EkfHeldByContactTest, systemFlagUpdateSaysWhenItWasNotTaken)
 {
 	// The EKF takes one system flag update per observation interval. Regression: one that came sooner was

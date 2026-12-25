@@ -44,6 +44,7 @@ void ZeroVelocityUpdate::reset()
 {
 	_time_last_fuse = 0;
 	_flow_sample_seen = 0;
+	_flow_time_counted = 0;
 	_flow_innovation[0] = 0.f;
 	_flow_innovation[1] = 0.f;
 	_flow_rejected = 0;
@@ -51,7 +52,7 @@ void ZeroVelocityUpdate::reset()
 	_hold_contradicted = false;
 }
 
-bool ZeroVelocityUpdate::flowContradictsTheHold(Ekf &ekf)
+bool ZeroVelocityUpdate::flowContradictsTheHold(Ekf &ekf, uint64_t time_us)
 {
 	if (!ekf.held_by_contact()) {
 		_flow_innovation[0] = 0.f;
@@ -66,10 +67,16 @@ bool ZeroVelocityUpdate::flowContradictsTheHold(Ekf &ekf)
 	// Called with the vehicle stopped near a ceiling but not on it, or come off it and not yet noticed, the hold
 	// pins a velocity that is not zero. Flow then keeps an innovation the hold overrules (at a ceiling's height
 	// half a metre a second is within the innovation gate), or, faster, is gated out as an outlier.
+	// Flow on slot 0, where a single flow sensor is.
 	const auto &flow = ekf.aid_src_optical_flow();
+	const bool sample_new = (flow.timestamp_sample != _flow_sample_seen);
+	_flow_sample_seen = flow.timestamp_sample;
 
-	if (flow.timestamp_sample != _flow_sample_seen) {
-		_flow_sample_seen = flow.timestamp_sample;
+	// Only a sample the flow source fuses says anything about the vehicle's movement. Its innovation is worked out
+	// for every sample, and one of poor quality, or taken out of the sensor's range, is "rejected" too: three of
+	// those would drop the hold on a floor too dark or too far to read, which is where the hold is needed.
+	if (sample_new && ekf.optical_flow_sample_usable()) {
+		_flow_time_counted = time_us;
 
 		const float variance = (flow.innovation_variance[0] > flow.innovation_variance[1]) ? flow.innovation_variance[0] :
 				       flow.innovation_variance[1];
@@ -98,8 +105,20 @@ bool ZeroVelocityUpdate::flowContradictsTheHold(Ekf &ekf)
 				_hold_contradicted = false;
 			}
 		}
+
+	} else if (time_us > _flow_time_counted + kFlowQuietUs) {
+		// Flow has stopped saying anything (silent, too dark, out of range): it contradicts nothing now. Left
+		// standing, a contradiction could not be taken back, since only flow can do that, and the estimate would
+		// run out of aiding on the ceiling.
+		_flow_innovation[0] = 0.f;
+		_flow_innovation[1] = 0.f;
+		_flow_rejected = 0;
+		_flow_still = 0;
+		_hold_contradicted = false;
 	}
 
+#else
+	(void)time_us;
 #endif // CONFIG_EKF2_OPTICAL_FLOW
 
 	return _hold_contradicted;
@@ -108,7 +127,7 @@ bool ZeroVelocityUpdate::flowContradictsTheHold(Ekf &ekf)
 bool ZeroVelocityUpdate::update(Ekf &ekf, const estimator::imuSample &imu_delayed)
 {
 	// every optical flow sample is looked at, not one in a few
-	const bool hold_contradicted = flowContradictsTheHold(ekf);
+	const bool hold_contradicted = flowContradictsTheHold(ekf, imu_delayed.time_us);
 
 	// Fuse zero velocity at a limited rate (every 200 milliseconds)
 	const bool zero_velocity_update_data_ready = (_time_last_fuse + 200'000 < imu_delayed.time_us);

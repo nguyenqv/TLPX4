@@ -348,6 +348,7 @@ void OpticalFlowSource::update(Ekf &ekf, const imuSample &imu_delayed, const boo
 
 		// If the height is relative to the ground, terrain height cannot be observed.
 		_terrain = _active && !(ekf._height_sensor_ref == HeightSensor::RANGE);
+		_sample_usable = _active && continuing_conditions_passing && is_quality_good && is_magnitude_good && is_tilt_good;
 
 		if (_active) {
 			if (continuing_conditions_passing) {
