@@ -138,6 +138,10 @@ private:
 	void startBrake(const hrt_abstime now);
 	void stepBrake(float t, const hrt_abstime now);
 	void stepCatch(float t, const hrt_abstime now);
+	/** Whether a vehicle found back on the ceiling after it came off is to perch on. */
+	bool perchOnAgain() const;
+	/** Back to the perch, sealed on again in the brake or the catch. */
+	void perchOn(const char *where, const hrt_abstime now);
 	void stepLand(float t, const hrt_abstime now);
 	void abortClimb(uint8_t reason, const hrt_abstime now);
 	void endApproach(uint8_t reason, const hrt_abstime now);
@@ -167,6 +171,8 @@ private:
 	bool sensorAlive(const hrt_abstime now) const;
 	static bool hoverThrustPlausible(float thrust);
 	bool gapValid() const { return PX4_ISFINITE(_gap); }
+	/** The gap over what the upward sensor reads sealed, where a top-up has shown that (see PerchHold). */
+	float sealGap() const { return _gap - _perch_hold.gapBaseline(); }
 	bool floorSensorAlive(const hrt_abstime now) const;
 	bool speedAgreed(const hrt_abstime now) const;
 	float climbSpeed() const { return _vehicle_local_position.v_z_valid ? -_vehicle_local_position.vz : NAN; }
@@ -278,6 +284,7 @@ private:
 	float _z_release{NAN};
 	float _z_catch{NAN};
 	bool _catch_from_sensor{false};
+	bool _catch_unplaced_reported{false};
 	ceiling_perch::CatchHeight _catch_height{};
 	ceiling_perch::Persistence _sealed_in_brake{};
 	int _reseals{0};                  ///< times a detached vehicle sealed on again in the brake and perched on

@@ -768,13 +768,163 @@ TEST(CeilingPerchLogic, HoldEndsATopUpOnAGapThatIsNotThere)
 	EXPECT_EQ(run.hold.topups(), 1); // not again on the same reading
 	EXPECT_NEAR(run.plant.rotor_speed, 0.85f + PerchHold::TOPUP_STEP, 0.005f);
 	EXPECT_LT(run.thrust, 0.6f);
-	// a real opening over the offset still tops up, and ends when the reading is back at the offset
+	// a bump still tops up, and that top-up ends on the reading back at the offset, not by time
 	run.run(20.f + BUMP_TIME, BUMP);
-	run.run(40.f);
+	run.run(20.f + BUMP_TIME + 1.f);
 	EXPECT_EQ(run.hold.topups(), 2);
 	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_EQ(run.topup_timeouts, 1);
+	run.run(40.f);
+	EXPECT_EQ(run.hold.topups(), 2);
 	EXPECT_EQ(run.detached, 0);
 	EXPECT_LT(run.plant.gap, 0.0005f);
+}
+
+namespace
+{
+// the hold fed readings directly, on a fixed thrust (no telemetry): what it makes of the gap alone
+struct GapRun {
+	PerchHold hold{};
+	float t{0.f};
+	int detached{0};
+	int resealed{0};
+	int timeouts{0};
+
+	GapRun()
+	{
+		PerchHold::Config config{};
+		config.hold = 0.8f;
+		config.speed_target = NAN;
+		hold.start(config, CONTACT_THRUST, NAN);
+	}
+
+	void run(float duration, float gap)
+	{
+		for (const float until = t + duration; t < until; t += DT) {
+			PerchHold::Input in{};
+			in.time = t;
+			in.thrust = 0.8f;
+			in.gap_valid = true;
+			in.gap = gap;
+			in.down_speed_valid = true;
+			hold.update(in);
+			detached += (hold.events() & PerchHold::EVENT_DETACHED) ? 1 : 0;
+			resealed += (hold.events() & PerchHold::EVENT_RESEALED) ? 1 : 0;
+			timeouts += (hold.events() & PerchHold::EVENT_TOPUP_TIMEOUT) ? 1 : 0;
+		}
+	}
+};
+} // namespace
+
+TEST(CeilingPerchLogic, HoldJudgesTheGapOverTheSensorsOffset)
+{
+	// Sealed, the sensor reads 6 mm. Regression: with that taken as its offset, the top-up was judged over it but
+	// the detachment was not, so the gap that would start the next top-up (11 mm read) was past the one that
+	// called the vehicle off (10 mm): a slip of 4 mm ended the perch with no top-up before it.
+	GapRun run;
+	run.run(5.f, 0.006f);
+	ASSERT_EQ(run.hold.topups(), 1);
+	ASSERT_EQ(run.timeouts, 1);
+	EXPECT_NEAR(run.hold.gapBaseline(), 0.006f, 0.0002f);
+	// 4.5 mm of opening: under the top-up gap, and not a detachment
+	run.run(1.f, 0.0105f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.detached, 0);
+	// 6 mm of opening: a top-up, which ends when the reading is back near the offset
+	run.run(0.5f, 0.012f);
+	EXPECT_EQ(run.hold.topups(), 2);
+	EXPECT_TRUE(run.hold.topupActive());
+	EXPECT_EQ(run.detached, 0);
+	run.run(1.f, 0.0065f);
+	EXPECT_FALSE(run.hold.topupActive());
+	EXPECT_EQ(run.resealed, 1);
+	EXPECT_EQ(run.timeouts, 1);
+	// 22 mm of opening, in the top-up it starts: within what a top-up may still pull back (28 mm read, which
+	// without the offset was past it)
+	run.run(0.2f, 0.028f);
+	EXPECT_TRUE(run.hold.topupActive());
+	EXPECT_EQ(run.detached, 0);
+	// 26 mm: off the ceiling
+	run.run(0.1f, 0.006f + PerchHold::TOPUP_DETACH_GAP + 0.001f);
+	EXPECT_GT(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldTakesNoMoreForTheOffsetThanOneCanBe)
+{
+	// 12 mm read through a top-up that does not end: an offset of GAP_BASELINE_MAX at the most, so that a vehicle
+	// hanging under the ceiling still reads as off it
+	GapRun run;
+	run.run(3.f, 0.012f);
+	EXPECT_EQ(run.timeouts, 1);
+	EXPECT_FLOAT_EQ(run.hold.gapBaseline(), PerchHold::GAP_BASELINE_MAX);
+	EXPECT_EQ(run.detached, 0);
+	// the 4 mm over it are under the top-up gap
+	run.run(2.f, 0.012f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	// and a vehicle hanging 26 mm under where the offset puts the ceiling is off it
+	run.run(0.5f, PerchHold::GAP_BASELINE_MAX + PerchHold::TOPUP_DETACH_GAP + 0.001f);
+	EXPECT_GT(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldLowersTheOffsetWhenTheSensorReadsLess)
+{
+	// what was taken for the offset was a vehicle hanging low: seated again the sensor reads 1 mm, and the gap is
+	// judged from there, not from 6 mm under it
+	GapRun run;
+	run.run(5.f, 0.006f);
+	ASSERT_NEAR(run.hold.gapBaseline(), 0.006f, 0.0002f);
+	run.run(3.f, 0.001f);
+	EXPECT_NEAR(run.hold.gapBaseline(), 0.001f, 0.0002f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	// kept across a contact that follows a detachment (the same sensor), within what an offset can be
+	run.hold.keepGapBaseline(0.02f);
+	EXPECT_FLOAT_EQ(run.hold.gapBaseline(), PerchHold::GAP_BASELINE_MAX);
+	run.hold.keepGapBaseline(NAN);
+	EXPECT_FLOAT_EQ(run.hold.gapBaseline(), 0.f);
+}
+
+TEST(CeilingPerchLogic, HoldDoesNotTakeLoadedRotorsForASeal)
+{
+	// Contact called a moment before the seal, the rotors still loaded as in free air; sealed after, the unloading
+	// measured. Later the sensor reads a gap and the rotors turn as in free air again: open. Regression: "as fast
+	// as at contact" ended that top-up in a third of a second, and took the open gap for the sensor's offset.
+	PerchHold hold;
+	PerchHold::Config config = speedHold();
+	const float unload = 1.2f;
+	hold.start(config, CONTACT_THRUST, std::sqrt(CONTACT_THRUST));
+	float thrust = CONTACT_THRUST;
+	float t = 0.f;
+	int resealed = 0;
+	int timeouts = 0;
+
+	auto run = [&](float duration, float gap, float rotors) {
+		for (const float until = t + duration; t < until; t += DT) {
+			PerchHold::Input in{};
+			in.time = t;
+			in.thrust = thrust;
+			in.speed = rotors * std::sqrt(thrust);
+			in.gap_valid = true;
+			in.gap = gap;
+			in.down_speed_valid = true;
+			thrust = hold.update(in);
+			resealed += (hold.events() & PerchHold::EVENT_RESEALED) ? 1 : 0;
+			timeouts += (hold.events() & PerchHold::EVENT_TOPUP_TIMEOUT) ? 1 : 0;
+		}
+	};
+
+	run(4.f, 0.f, unload);
+	ASSERT_NEAR(hold.unload(), unload, 0.05f);
+	ASSERT_EQ(hold.topups(), 0);
+	// open: the gap read, the rotors loaded
+	run(1.f, 0.007f, 1.f);
+	EXPECT_GE(hold.topups(), 1);
+	EXPECT_TRUE(hold.topupActive());
+	EXPECT_EQ(resealed, 0);
+	// sealed again though the sensor still reads its gap: the rotors unloaded on the top-up's thrust end it
+	run(0.5f, 0.007f, unload);
+	EXPECT_FALSE(hold.topupActive());
+	EXPECT_EQ(resealed, 1);
+	EXPECT_EQ(timeouts, 0);
 }
 
 TEST(CeilingPerchLogic, HoldEndsATopUpOnTheRotorsWhereTheyShowTheSeal)
@@ -818,9 +968,29 @@ TEST(CeilingPerchLogic, HoldOpenLoopTopUpsAreCappedAndFade)
 	EXPECT_LE(run.hold.holdStep(), PerchHold::HOLD_STEP_MAX);
 	EXPECT_GT(run.hold.holdStep(), PerchHold::HOLD_STEP_MAX - 0.02f);
 	EXPECT_EQ(run.detached, 0);
+	// a hold that needed its step again and again keeps it: each top-up halves the fade
 	run.run(35.f + PerchHold::HOLD_STEP_MAX / PerchHold::HOLD_STEP_DECAY + 10.f, 0.f, false);
+	EXPECT_GT(run.hold.holdStep(), PerchHold::HOLD_STEP_MAX - 0.03f);
+}
+
+TEST(CeilingPerchLogic, HoldOpenLoopOneTopUpFadesInAMinute)
+{
+	// one bump (noise on the gap would do the same): the step it added is gone a minute later
+	HoldRun run;
+	run.blind_gap = 0.025f;
+	PerchHold::Config config{};
+	config.hold = 0.8f;
+	config.speed_target = NAN;
+	run.start(config);
+	run.run(5.f, 0.f, false);
+	run.run(5.f + BUMP_TIME, 2.f * BUMP, false);
+	run.run(10.f, 0.f, false);
+	ASSERT_EQ(run.hold.topups(), 1);
+	EXPECT_GT(run.hold.holdStep(), 0.02f);
+	run.run(10.f + PerchHold::TOPUP_STEP_THRUST / PerchHold::HOLD_STEP_DECAY + 1.f, 0.f, false);
 	EXPECT_FLOAT_EQ(run.hold.holdStep(), 0.f);
 	EXPECT_NEAR(run.thrust, 0.8f, 1e-4f);
+	EXPECT_EQ(run.detached, 0);
 }
 
 TEST(CeilingPerchLogic, HoldNeverUnderItsFloor)
@@ -839,6 +1009,40 @@ TEST(CeilingPerchLogic, HoldNeverUnderItsFloor)
 
 	EXPECT_GE(lowest, 0.5f);
 	EXPECT_NEAR(run.thrust, 0.5f, 1e-4f);
+	EXPECT_EQ(run.detached, 0);
+	// On the floor the rotors turn well above the target (1.2 * sqrt(0.5) against 0.6). Regression: the seal
+	// monitor went on comparing with the target, and a leak had a quarter of the speed to fall before it showed.
+	EXPECT_NEAR(run.hold.shortfall(), 0.f, 0.01f);
+	// and the loop has not wound down against the floor: asked for more, it gives more at once
+	run.plant.unload = 1.f; // the seal gone from the rotors: they slow on the same thrust
+	run.run(run.t + 0.3f);
+	EXPECT_GT(run.hold.topups() + run.hold.sealLeaks(), 0);
+}
+
+TEST(CeilingPerchLogic, HoldEndsTheProbeWhereTheThrustIsOnItsFloor)
+{
+	// The speed held needs about half of hover, and that is the floor: lowering the target further changes nothing.
+	// Regression: the probe went on down to its own floor, reported no leak, and left the seal monitor a target
+	// the rotors were far above.
+	HoldRun run;
+	PerchHold::Config config = speedHold(0.85f);
+	config.probe = true;
+	config.probe_min = 0.6f;
+	config.floor = 0.5f;
+	run.start(config);
+	float lowest = INFINITY;
+
+	for (float until = DT; until < 30.f; until += DT) {
+		run.run(until);
+		lowest = (run.thrust < lowest) ? run.thrust : lowest;
+	}
+
+	EXPECT_EQ(run.hold.probeState(), SpeedProbe::State::Done);
+	EXPECT_FALSE(std::isfinite(run.hold.probeFound()));
+	// the speed the floor gives, 1.2 * sqrt(0.5)
+	EXPECT_NEAR(run.hold.speedTarget(), 1.2f * std::sqrt(0.5f), 0.01f);
+	EXPECT_GE(lowest, 0.5f);
+	EXPECT_EQ(run.hold.topups(), 0);
 	EXPECT_EQ(run.detached, 0);
 }
 
@@ -1053,6 +1257,73 @@ TEST(CeilingPerchLogic, HoldResumesFromTheReleaseThrust)
 	EXPECT_EQ(run.detached, 0);
 }
 
+namespace
+{
+// a release that does not let go: the rotors on its thrust for a while, the hold not asked
+void heldRelease(HoldRun &run, float duration, float thrust)
+{
+	for (const float until = run.t + duration; run.t < until; run.t += DT) {
+		run.plant.step(DT, thrust);
+	}
+}
+} // namespace
+
+TEST(CeilingPerchLogic, HoldResumesWithoutOvershootFromRotorsThatSlowed)
+{
+	// Through the release the rotors slowed to its thrust. Regression: the loop came back on the integrator it had
+	// before, saw the rotors a quarter under the target, and wound up to its limit while the thrust eased in.
+	HoldRun run;
+	run.plant.suction = 0.8f;
+	run.start(speedHold());
+	run.run(10.f);
+	const float settled = run.thrust;
+	heldRelease(run, 1.5f, 0.3f);
+	ASSERT_LT(run.plant.rotor_speed, 0.7f);
+	run.hold.resume(run.t, 0.3f);
+	float highest = 0.f;
+
+	for (float until = run.t + DT; until < 16.f; until += DT) {
+		run.run(until);
+		highest = (run.thrust > highest) ? run.thrust : highest;
+	}
+
+	EXPECT_LT(highest, settled + 0.1f);
+	EXPECT_NEAR(run.thrust, settled, 0.02f);
+	EXPECT_NEAR(run.plant.rotor_speed, 0.85f, 0.01f);
+	EXPECT_EQ(run.hold.topups(), 0);
+	EXPECT_EQ(run.speed_back_events, 0);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldResumeEndsATopUpTheReleaseBeganIn)
+{
+	// A release begun in a top-up, which did not let go. Regression: the top-up was still on at the resume and
+	// ended by time on the first update: the contact thrust for a cycle, and the gap the release had opened taken
+	// for the sensor's offset.
+	HoldRun run;
+	run.start(speedHold());
+	run.run(10.f);
+	run.run(10.f + BUMP_TIME, BUMP);
+
+	// the top-up has the top back on the ceiling, and is still on (it ends a third of a second after)
+	while ((run.plant.gap > 0.0001f) && (run.t < 10.3f)) {
+		run.run(run.t + DT);
+	}
+
+	ASSERT_TRUE(run.hold.topupActive());
+	ASSERT_LT(run.plant.gap, 0.0002f);
+	run.plant.suction = 0.8f; // holds on any thrust above 0.2: the release at 0.3 does not let go
+	heldRelease(run, 3.f, 0.3f);
+	run.hold.resume(run.t, 0.3f);
+	EXPECT_FALSE(run.hold.topupActive());
+	run.run(run.t + DT);
+	EXPECT_LT(run.thrust, 0.35f);
+	run.run(run.t + 3.f);
+	EXPECT_EQ(run.topup_timeouts, 0);
+	EXPECT_FLOAT_EQ(run.hold.gapBaseline(), 0.f);
+	EXPECT_EQ(run.detached, 0);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The release
 
@@ -1091,6 +1362,27 @@ TEST(CeilingPerchLogic, ReleaseLetsGoOnTheGap)
 	EXPECT_NEAR(t, 0.2f, 1.5f * DT);
 	EXPECT_FLOAT_EQ(release.thrust(), 0.59f);
 	EXPECT_FALSE(release.timed());
+}
+
+TEST(CeilingPerchLogic, ReleaseNotOnAGapThatClosedAgain)
+{
+	// A release begun in the last centimetre of the creep: the top 12 mm under the ceiling, and on it a moment
+	// later (the suction). Regression (flown): the gap once seen counted as let go, and the vehicle was braked on
+	// the ceiling; the catch found it there a second later.
+	Release release;
+	release.start(releaseConfig(), 0.f);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(release, t, 0.05f, true, true, 0.012f, true, 0.f), Release::State::Releasing);
+	EXPECT_EQ(releaseUntil(release, t, 0.6f, true, true, 0.f, true, 0.f), Release::State::Releasing);
+	// and let go when the gap opens for good
+	EXPECT_EQ(releaseUntil(release, t, 1.f, true, true, 0.012f, true, 0.f), Release::State::LetGo);
+	EXPECT_NEAR(t, 0.6f, 2.5f * DT);
+	// the gap stays as last read between the sensor's readings
+	Release sparse;
+	sparse.start(releaseConfig(), 0.f);
+	t = 0.f;
+	EXPECT_EQ(releaseUntil(sparse, t, 0.05f, true, true, 0.012f, true, 0.f), Release::State::Releasing);
+	EXPECT_EQ(releaseUntil(sparse, t, 1.f, true, false, NAN, true, 0.f), Release::State::LetGo);
 }
 
 TEST(CeilingPerchLogic, ReleaseLetsGoOnTheFallNotOnTheBias)
@@ -1828,6 +2120,69 @@ TEST(CeilingPerchLogic, RotorSpeedBridgesAFewCyclesAndMakesUpForLittle)
 	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 3000.f * (1.f - RotorSpeed::SCALE_LIMIT), 0.1f);
 }
 
+TEST(CeilingPerchLogic, RotorSpeedDropsItsRescalingAfterAGap)
+{
+	// One ESC out: the speed goes on, rescaled by 3 %. Then nothing for longer than is bridged, and all four back.
+	// Regression: the 3 % stayed for the rest of the perch, and read as a leak in the seal.
+	EscReading escs[4] {{2005.f, 0.f, true}, {1882.f, 0.f, true}, {2005.f, 0.f, true}, {1882.f, 0.f, true}};
+	RotorSpeed rotors;
+	rotors.update(escs, 4, true, DT);
+	escs[1].online = false;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
+	ASSERT_LT(rotors.scale(), 0.98f);
+	escs[0].online = false;
+
+	for (float t = 0.f; t < 2.f * RotorSpeed::BRIDGE_TIME; t += DT) {
+		rotors.update(escs, 4, true, DT);
+	}
+
+	EXPECT_FALSE(std::isfinite(rotors.update(escs, 4, true, DT)));
+	escs[0].online = true;
+	escs[1].online = true;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
+	EXPECT_FLOAT_EQ(rotors.scale(), 1.f);
+}
+
+TEST(CeilingPerchLogic, RotorSpeedEasesItsRescalingOutWithEveryEscBack)
+{
+	// An ESC comes back in the cycle the rotors sped up by 2 %: the speed goes on without a step, and the 2 % it
+	// took in ease out over the next seconds, slowly against the speed loop and the seal monitor.
+	EscReading escs[4] {{2000.f, 0.f, true}, {2000.f, 0.f, true}, {2000.f, 0.f, true}, {2000.f, 0.f, true}};
+	RotorSpeed rotors;
+	rotors.update(escs, 4, true, DT);
+	escs[1].online = false;
+	rotors.update(escs, 4, true, DT);
+	escs[1].online = true;
+
+	for (EscReading &esc : escs) {
+		esc.speed = 2040.f;
+	}
+
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2000.f);
+	const float after_a_cycle = rotors.update(escs, 4, true, DT);
+	EXPECT_GT(after_a_cycle, 2000.f);
+	EXPECT_LT(after_a_cycle, 2000.f * (1.f + 2.f * RotorSpeed::RELAX_RATE * DT));
+	float speed = after_a_cycle;
+
+	for (float t = 0.f; t < 1.5f; t += DT) {
+		speed = rotors.update(escs, 4, true, DT);
+	}
+
+	EXPECT_FLOAT_EQ(speed, 2040.f);
+	EXPECT_FLOAT_EQ(rotors.scale(), 1.f);
+	// with one ESC still out it stays: there is nothing to ease it to
+	escs[2].online = false;
+	escs[0].speed = 2140.f;
+	rotors.update(escs, 4, true, DT);
+	const float scale = rotors.scale();
+
+	for (float t = 0.f; t < 1.f; t += DT) {
+		rotors.update(escs, 4, true, DT);
+	}
+
+	EXPECT_FLOAT_EQ(rotors.scale(), scale);
+}
+
 namespace
 {
 SpeedReference referenceOf(int samples, float speed, float thrust, float wobble = 0.f)
@@ -1946,9 +2301,15 @@ TEST(CeilingPerchLogic, BatteryReserveWantsFreshData)
 	EXPECT_FALSE(battery.low(0.f, 0.f));
 	battery.reading(0.5f, true);
 	EXPECT_TRUE(battery.low(0.f, 0.f));
-	// a remaining charge that is not known (-1) is not at the reserve by itself
-	battery.reading(-1.f, false);
-	EXPECT_FALSE(battery.low(0.f, 0.15f));
+	// A battery that does not say its charge is no data: its message does not count, and the age runs on.
+	// Regression: -1 read as a charge above every reserve, with no warning to come from it either.
+	BatteryReserve unknown;
+	EXPECT_FALSE(unknown.reading(-1.f, false));
+	EXPECT_FALSE(unknown.reading(NAN, false));
+	EXPECT_FALSE(unknown.fresh(0.f));
+	EXPECT_TRUE(unknown.low(0.f, 0.15f));
+	EXPECT_TRUE(unknown.reading(0.f, false));
+	EXPECT_TRUE(unknown.fresh(0.f));
 }
 
 TEST(CeilingPerchLogic, CatchHeightFromTheMedianOfReadingsThatFit)
@@ -1965,6 +2326,33 @@ TEST(CeilingPerchLogic, CatchHeightFromTheMedianOfReadingsThatFit)
 	EXPECT_NEAR(height.z(), -2.90f + catch_gap, 0.011f);
 	// placed once
 	EXPECT_TRUE(height.update(true, true, 1.f, max_gap, 1.f, -1.90f, catch_gap));
+	EXPECT_NEAR(height.z(), -2.90f + catch_gap, 0.011f);
+}
+
+TEST(CeilingPerchLogic, EstimatorResetsReachWhatIsUnderWay)
+{
+	// The vertical speed estimate reset by 0.3 m/s down in a release: the vehicle has not begun to fall.
+	// Regression: the speed the release began on was a copy the reset did not reach, and the step read as a fall.
+	Release::Config config = releaseConfig();
+	Release stepped;
+	stepped.start(config, 0.f);
+	float t = 0.f;
+	EXPECT_EQ(releaseUntil(stepped, t, 0.5f, true, true, 0.f, true, 0.3f), Release::State::LetGo);
+	Release followed;
+	followed.start(config, 0.f);
+	followed.speedReset(0.3f);
+	t = 0.f;
+	EXPECT_EQ(releaseUntil(followed, t, 0.5f, true, true, 0.f, true, 0.3f), Release::State::Releasing);
+
+	// the height estimate reset by 1 m between the catch's readings: they still agree on the ceiling
+	const float catch_gap = 0.45f;
+	CatchHeight height;
+	EXPECT_FALSE(height.update(true, true, 0.10f, 4.f, 0.10f, -2.80f, catch_gap));
+	EXPECT_FALSE(height.update(true, true, 0.13f, 4.f, 0.12f, -2.78f, catch_gap));
+	height.heightReset(1.f);
+	EXPECT_TRUE(height.update(true, true, 0.15f, 4.f, 0.15f, -1.75f, catch_gap));
+	EXPECT_NEAR(height.z(), -1.90f + catch_gap, 0.011f);
+	height.heightReset(-1.f);
 	EXPECT_NEAR(height.z(), -2.90f + catch_gap, 0.011f);
 }
 
