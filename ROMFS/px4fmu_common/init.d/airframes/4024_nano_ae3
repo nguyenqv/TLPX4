@@ -245,17 +245,20 @@ param set-default NAV_DLL_ACT 0
 # COM_RCL_EXCEPT and MAN_OVERRIDE_SPD stay at their defaults. On a ceiling
 # no mode but ceiling_perch can let go, so from the last centimetres of
 # the creep until the catch has read the ceiling above the vehicle again
-# the commander itself leaves manual control loss and the sticks to
-# ceiling_perch, and a mode asked for (the mode or Offboard switch, a
-# ground station) waits until ceiling_perch has let go. In the perch's own
-# climb and in every other Offboard flight, the AE3's included, PX4's
+# the commander itself leaves manual control loss to ceiling_perch, and a
+# mode asked for waits until ceiling_perch has let go: the mode or
+# Offboard switch, a ground station, and PX4's stick takeover, which asks
+# for Position mode (a quick stick movement ends a perch). A failsafe
+# that PX4 can hold back waits the same way, 20 s at the most, and the
+# land detector does not call the vehicle landed up there. In the perch's
+# own climb and in every other Offboard flight, the AE3's included, PX4's
 # RC-loss failsafe, stick takeover and mode switches act as usual.
 #
 # What still takes a vehicle on the ceiling out of ceiling_perch's hands,
-# into a mode that cannot let go: any other failsafe set to act (battery,
-# data link: both only warn here). On the ceiling the ways down are a
-# stick past half travel, a mode switch, 'ceiling_perch release' and the
-# kill switch (a drop).
+# into a mode that cannot let go: a failsafe PX4 never holds back, set to
+# act (a geofence, the wind and flight time limits, a detected failure:
+# none is set here). On the ceiling the ways down are the sticks, a mode
+# switch, 'ceiling_perch release' and the kill switch (a drop).
 #
 # The AE3 can start a perch itself, from its hover, and has the vehicle
 # back in Offboard after the catch: AE3_PERCH_EN 1 (off by default), and
