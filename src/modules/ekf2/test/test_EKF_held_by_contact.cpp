@@ -177,3 +177,80 @@ TEST_F(EkfHeldByContactTest, noEffectOnceReleased)
 	// THEN: the variance grows again as under any velocity-only aiding
 	EXPECT_GT(horizontalPositionVariance(_ekf), 4.f * var_released);
 }
+
+TEST_F(EkfHeldByContactTest, statusFlagWhileFused)
+{
+	// the hold shows in the control status, for the log: not before it is asked for, not after
+	EXPECT_FALSE(_ekf->control_status_flags().held_by_contact);
+	_ekf->set_held_by_contact(true);
+	_sensor_simulator.runSeconds(1);
+	EXPECT_TRUE(_ekf->control_status_flags().held_by_contact);
+	_ekf->set_held_by_contact(false);
+	_sensor_simulator.runSeconds(1);
+	EXPECT_FALSE(_ekf->control_status_flags().held_by_contact);
+}
+
+TEST_F(EkfHeldByContactTest, horizontalEstimateStaysValidWithoutFlow)
+{
+	// GIVEN: held, and optical flow gone (the floor out of its range under a ceiling)
+	_ekf->set_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	_sensor_simulator.stopFlow();
+
+	// WHEN: longer than the estimator dead-reckons without aiding
+	_sensor_simulator.runSeconds(20);
+
+	// THEN: the zero horizontal velocity counts as aiding, and there is an estimate to fly the vehicle off on.
+	// Regression: it was credited on the ground only, and the horizontal estimate went invalid up there.
+	EXPECT_TRUE(_ekf->isLocalHorizontalPositionValid());
+	EXPECT_FALSE(_ekf->control_status_flags().inertial_dead_reckoning);
+}
+
+TEST_F(EkfHeldByContactTest, horizontalEstimateInvalidWithoutFlowWhenFree)
+{
+	// the same without the contact: dead reckoning, and then no estimate
+	_sensor_simulator.stopFlow();
+	_sensor_simulator.runSeconds(20);
+	EXPECT_FALSE(_ekf->isLocalHorizontalPositionValid());
+}
+
+TEST_F(EkfHeldByContactTest, notHeldAgainstOpticalFlow)
+{
+	// GIVEN: said to be held, while optical flow sees the floor go by at 0.5 m/s (contact called a few
+	// centimetres under the ceiling, or the vehicle come off it and not yet noticed)
+	_ekf->set_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	ASSERT_TRUE(_ekf->control_status_flags().held_by_contact);
+	flowSample moving = _sensor_simulator._flow.dataAtRest();
+	moving.flow_rate = Vector2f(0.f, 0.5f / 3.f); // [rad/s] at 3 m above the floor
+	_sensor_simulator._flow.setData(moving);
+
+	// WHEN: for three seconds
+	_sensor_simulator.runSeconds(3);
+
+	// THEN: the hold is dropped, and the estimate follows the flow. Regression: the hold pinned the velocity at
+	// zero and the flow that said otherwise was gated out as an outlier.
+	EXPECT_FALSE(_ekf->control_status_flags().held_by_contact);
+	EXPECT_GT(_ekf->getVelocity().xy().norm(), 0.25f);
+
+	// and taken up again once flow finds the vehicle still
+	_sensor_simulator._flow.setData(_sensor_simulator._flow.dataAtRest());
+	_sensor_simulator.runSeconds(10);
+	EXPECT_TRUE(_ekf->control_status_flags().held_by_contact);
+	EXPECT_LT(_ekf->getVelocity().xy().norm(), 0.02f);
+}
+
+TEST_F(EkfHeldByContactTest, systemFlagUpdateSaysWhenItWasNotTaken)
+{
+	// The EKF takes one system flag update per observation interval. Regression: one that came sooner was
+	// dropped without a word, and the end of a hold with it, until the next update half a second later.
+	systemFlagUpdate flags{};
+	flags.time_us = _ekf->time_delayed_us() + 1'000'000;
+	flags.in_air = true;
+	EXPECT_TRUE(_ekf->setSystemFlagData(flags));
+	flags.time_us += 1'000;
+	flags.held_by_contact = true;
+	EXPECT_FALSE(_ekf->setSystemFlagData(flags));
+	flags.time_us += 100'000;
+	EXPECT_TRUE(_ekf->setSystemFlagData(flags));
+}

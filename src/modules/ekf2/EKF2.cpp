@@ -2111,6 +2111,7 @@ void EKF2::PublishStatusFlags(const hrt_abstime &timestamp)
 		status_flags.cs_gnss_hgt_fault      = _ekf.control_status_flags().gnss_hgt_fault;
 		status_flags.cs_in_transition       = _ekf.control_status_flags().in_transition;
 		status_flags.cs_heading_observable  = _ekf.control_status_flags().heading_observable;
+		status_flags.cs_held_by_contact     = _ekf.control_status_flags().held_by_contact;
 
 		status_flags.fault_status_changes     = _filter_fault_status_changes;
 		status_flags.fs_bad_mag_x             = _ekf.fault_status_flags().bad_mag_x;
@@ -2687,17 +2688,19 @@ void EKF2::UpdateRangeSample(ekf2_timestamps_s &ekf2_timestamps)
 void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 {
 	// held still by a contact in the air: perched on a ceiling by ceiling_perch (which publishes its status
-	// every cycle while it flies, so a silent one has stopped)
+	// every cycle while it flies, so a silent one has stopped). Only with evidence of the seal: contact is also
+	// called stopped a few centimetres under the ceiling, where the vehicle can still drift.
 	if (_ceiling_perch_status_sub.updated()) {
 		ceiling_perch_status_s ceiling_perch_status;
 
 		if (_ceiling_perch_status_sub.copy(&ceiling_perch_status)) {
-			_ceiling_perch_phase = ceiling_perch_status.phase;
+			_ceiling_perch_sealed = (ceiling_perch_status.phase == ceiling_perch_status_s::PHASE_PERCHED)
+						&& ceiling_perch_status.sealed;
 			_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
 		}
 	}
 
-	const bool held_by_contact = (_ceiling_perch_phase == ceiling_perch_status_s::PHASE_PERCHED)
+	const bool held_by_contact = _ceiling_perch_sealed
 				     && (ekf2_timestamps.timestamp < _ceiling_perch_status_timestamp + 500_ms);
 	const bool held_changed = (held_by_contact != _held_by_contact);
 
@@ -2709,8 +2712,9 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 		}
 	}
 
-	// EKF system flags
-	if (_status_sub.updated() || _vehicle_land_detected_sub.updated() || held_changed) {
+	// EKF system flags. An update the EKF did not take (it takes one per observation interval) is sent again:
+	// dropped, the end of a hold stayed on until the next vehicle_status, half a second into a release.
+	if (_status_sub.updated() || _vehicle_land_detected_sub.updated() || held_changed || _system_flags_pending) {
 
 		systemFlagUpdate flags{};
 		flags.time_us = ekf2_timestamps.timestamp;
@@ -2773,7 +2777,7 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 
 		flags.held_by_contact = _held_by_contact;
 
-		_ekf.setSystemFlagData(flags);
+		_system_flags_pending = !_ekf.setSystemFlagData(flags);
 	}
 }
 

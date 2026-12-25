@@ -146,7 +146,8 @@ public:
 	void setRangingBeaconData(const rangingBeaconSample &ranging_beacon_sample);
 #endif // CONFIG_EKF2_RANGING_BEACON
 
-	void setSystemFlagData(const systemFlagUpdate &system_flags);
+	// returns false when the update was not taken (too soon after the last): the caller sends it again
+	bool setSystemFlagData(const systemFlagUpdate &system_flags);
 
 	// return a address to the parameters struct
 	// in order to give access to the application
@@ -193,6 +194,9 @@ public:
 	// held still by a contact in the air (e.g. perched on a ceiling): the horizontal velocity is zero
 	void set_held_by_contact(bool held) { _held_by_contact = held; }
 	bool held_by_contact() const { return _held_by_contact; }
+	// whether that zero horizontal velocity is being fused (not before the tilt is aligned, on the ground, or
+	// while optical flow says the vehicle moves)
+	void set_held_by_contact_fused(bool fused) { _control_status.flags.held_by_contact = fused; }
 
 	// return true if the attitude is usable
 	bool attitude_valid() const { return _control_status.flags.tilt_align; }

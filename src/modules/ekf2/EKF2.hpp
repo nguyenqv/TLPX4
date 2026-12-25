@@ -382,7 +382,8 @@ private:
 	uORB::Subscription _launch_detection_status_sub{ORB_ID(launch_detection_status)};
 	uORB::Subscription _ceiling_perch_status_sub{ORB_ID(ceiling_perch_status)};
 	hrt_abstime _ceiling_perch_status_timestamp{0};
-	uint8_t _ceiling_perch_phase{ceiling_perch_status_s::PHASE_IDLE};
+	bool _ceiling_perch_sealed{false};
+	bool _system_flags_pending{false}; ///< the last system flag update was not taken by the EKF
 	bool _held_by_contact{false};
 
 	uORB::Subscription _vehicle_command_sub{ORB_ID(vehicle_command)};

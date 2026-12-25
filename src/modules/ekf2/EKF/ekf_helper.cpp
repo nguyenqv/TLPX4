@@ -918,6 +918,13 @@ void Ekf::updateHorizontalDeadReckoningstatus()
 		if (aiding_expected_in_air) {
 			inertial_dead_reckoning = false;
 		}
+
+		// Held by a contact in the air (perched on a ceiling), its zero horizontal velocity is what a velocity aid
+		// gives. Without this the horizontal estimate went invalid when flow dropped out for ekf2_noaid_tout up
+		// there, and left nothing to fly the vehicle off on.
+		if (_control_status.flags.held_by_contact) {
+			inertial_dead_reckoning = false;
+		}
 	}
 
 	if (_control_status.flags.valid_fake_pos && isRecent(_aid_src_fake_pos.time_last_fuse, _params.no_aid_timeout_max)) {

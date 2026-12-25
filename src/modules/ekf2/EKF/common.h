@@ -623,6 +623,7 @@ uint64_t gnss_hgt_fault              :
 		uint64_t heading_observable      : 1; ///< 49 - true when heading is observable
 		uint64_t rngbcn_fusion           : 1; ///< 50 - true when ranging beacon position fusion is active
 		uint64_t armed                   : 1; ///< 51 - true when the vehicle is armed
+		uint64_t held_by_contact         : 1; ///< 52 - true while the zero horizontal velocity of a contact holding the vehicle in the air is fused
 
 	} flags;
 	uint64_t value;

@@ -49,7 +49,27 @@ public:
 
 private:
 
+	/**
+	 * Whether optical flow says the vehicle moves while a contact is said to hold it. Against a horizontal
+	 * velocity held at zero, flow that sees the floor go by leaves an innovation that does not average out, or,
+	 * faster, is rejected sample after sample.
+	 */
+	bool flowContradictsTheHold(Ekf &ekf);
+
+	static constexpr int kFlowRejectsContradict = 3;    ///< rejected flow samples in a row: the hold is wrong
+	static constexpr int kFlowFilterSamples = 30;       ///< samples the flow innovation is averaged over
+	// in standard deviations of one innovation; its average over 30 samples at rest has 0.13
+	static constexpr float kFlowContradictLevel = 0.6f; ///< averaged innovation above which the vehicle moves
+	static constexpr float kFlowAgreeLevel = 0.3f;      ///< and under which it is still
+	static constexpr int kFlowSamplesAgree = 20;        ///< still for this many samples: held after all
+
 	uint64_t _time_last_fuse{0}; ///< last time of zero velocity update (uSec)
+
+	uint64_t _flow_sample_seen{0}; ///< time of the last optical flow sample looked at
+	float _flow_innovation[2] {};  ///< the flow innovation, averaged
+	int _flow_rejected{0};
+	int _flow_still{0};
+	bool _hold_contradicted{false};
 
 };
 

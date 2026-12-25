@@ -43,14 +43,83 @@ ZeroVelocityUpdate::ZeroVelocityUpdate()
 void ZeroVelocityUpdate::reset()
 {
 	_time_last_fuse = 0;
+	_flow_sample_seen = 0;
+	_flow_innovation[0] = 0.f;
+	_flow_innovation[1] = 0.f;
+	_flow_rejected = 0;
+	_flow_still = 0;
+	_hold_contradicted = false;
+}
+
+bool ZeroVelocityUpdate::flowContradictsTheHold(Ekf &ekf)
+{
+	if (!ekf.held_by_contact()) {
+		_flow_innovation[0] = 0.f;
+		_flow_innovation[1] = 0.f;
+		_flow_rejected = 0;
+		_flow_still = 0;
+		_hold_contradicted = false;
+		return false;
+	}
+
+#if defined(CONFIG_EKF2_OPTICAL_FLOW)
+	// Called with the vehicle stopped near a ceiling but not on it, or come off it and not yet noticed, the hold
+	// pins a velocity that is not zero. Flow then keeps an innovation the hold overrules (at a ceiling's height
+	// half a metre a second is within the innovation gate), or, faster, is gated out as an outlier.
+	const auto &flow = ekf.aid_src_optical_flow();
+
+	if (flow.timestamp_sample != _flow_sample_seen) {
+		_flow_sample_seen = flow.timestamp_sample;
+
+		const float variance = (flow.innovation_variance[0] > flow.innovation_variance[1]) ? flow.innovation_variance[0] :
+				       flow.innovation_variance[1];
+		float level = 0.f;
+
+		if (PX4_ISFINITE(flow.innovation[0]) && PX4_ISFINITE(flow.innovation[1]) && (variance > 0.f)) {
+			for (int i = 0; i < 2; i++) {
+				_flow_innovation[i] += (flow.innovation[i] - _flow_innovation[i]) / static_cast<float>(kFlowFilterSamples);
+			}
+
+			level = sqrtf((_flow_innovation[0] * _flow_innovation[0] + _flow_innovation[1] * _flow_innovation[1]) / variance);
+		}
+
+		_flow_rejected = flow.innovation_rejected ? _flow_rejected + 1 : 0;
+
+		if ((_flow_rejected >= kFlowRejectsContradict) || (level > kFlowContradictLevel)) {
+			_hold_contradicted = true;
+			_flow_still = 0;
+
+		} else if (_hold_contradicted) {
+			// flow taken, and it finds the vehicle still
+			_flow_still = (!flow.innovation_rejected && (level < kFlowAgreeLevel)
+				       && (ekf.state().vel.xy().norm() < 0.05f)) ? _flow_still + 1 : 0;
+
+			if (_flow_still >= kFlowSamplesAgree) {
+				_hold_contradicted = false;
+			}
+		}
+	}
+
+#endif // CONFIG_EKF2_OPTICAL_FLOW
+
+	return _hold_contradicted;
 }
 
 bool ZeroVelocityUpdate::update(Ekf &ekf, const estimator::imuSample &imu_delayed)
 {
+	// every optical flow sample is looked at, not one in a few
+	const bool hold_contradicted = flowContradictsTheHold(ekf);
+
 	// Fuse zero velocity at a limited rate (every 200 milliseconds)
 	const bool zero_velocity_update_data_ready = (_time_last_fuse + 200'000 < imu_delayed.time_us);
 
 	if (zero_velocity_update_data_ready) {
+		// held still by a contact in the air (below): not on the ground, not before the tilt is known, and not
+		// against optical flow
+		const bool held = ekf.held_by_contact() && ekf.control_status_flags().in_air
+				  && ekf.control_status_flags().tilt_align && !hold_contradicted;
+		ekf.set_held_by_contact_fused(held);
+
 		const bool continuing_conditions_passing = ekf.control_status_flags().vehicle_at_rest
 				&& ekf.control_status_prev_flags().vehicle_at_rest
 				&& (!ekf.isVerticalVelocityAidingActive()
@@ -82,7 +151,7 @@ bool ZeroVelocityUpdate::update(Ekf &ekf, const estimator::imuSample &imu_delaye
 		// velocity-only horizontal aiding (optical flow) the horizontal position's variance otherwise grows
 		// although the vehicle does not move. The vertical velocity is left free: it is what shows the contact
 		// letting go.
-		if (ekf.held_by_contact() && ekf.control_status_flags().in_air && ekf.control_status_flags().tilt_align) {
+		if (held) {
 			static constexpr float kHeldVelocityNoise = 0.02f; // [m/s]
 			const float obs_var = sq(kHeldVelocityNoise);
 

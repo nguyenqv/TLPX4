@@ -488,10 +488,10 @@ void EstimatorInterface::setRangingBeaconData(const rangingBeaconSample &ranging
 }
 #endif // CONFIG_EKF2_RANGING_BEACON
 
-void EstimatorInterface::setSystemFlagData(const systemFlagUpdate &system_flags)
+bool EstimatorInterface::setSystemFlagData(const systemFlagUpdate &system_flags)
 {
 	if (!_initialised) {
-		return;
+		return false;
 	}
 
 	// Allocate the required buffer size if not previously done
@@ -502,7 +502,7 @@ void EstimatorInterface::setSystemFlagData(const systemFlagUpdate &system_flags)
 			delete _system_flag_buffer;
 			_system_flag_buffer = nullptr;
 			printBufferAllocationFailed("system flag");
-			return;
+			return false;
 		}
 	}
 
@@ -516,11 +516,12 @@ void EstimatorInterface::setSystemFlagData(const systemFlagUpdate &system_flags)
 		system_flags_new.time_us = time_us;
 
 		_system_flag_buffer->push(system_flags_new);
-
-	} else {
-		ECL_DEBUG("system flag update too fast %" PRIi64 " < %" PRIu64 " + %d", time_us,
-			  _system_flag_buffer->get_newest().time_us, _min_obs_interval_us);
+		return true;
 	}
+
+	ECL_DEBUG("system flag update too fast %" PRIi64 " < %" PRIu64 " + %d", time_us,
+		  _system_flag_buffer->get_newest().time_us, _min_obs_interval_us);
+	return false;
 }
 
 #if defined(CONFIG_EKF2_DRAG_FUSION)
