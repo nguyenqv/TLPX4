@@ -497,12 +497,17 @@ inline float rotorSpeed(const EscReading *escs, int count, bool driven, float ti
  * The rotors do not all turn at one speed (the centre of mass is off the
  * centre of thrust), so the median steps when an ESC drops out of it or comes
  * back: a few percent, which a loop holding that speed turns into thrust, and
- * a seal monitor into a leak. The speed goes on from where it was instead,
- * rescaled, by SCALE_LIMIT at most. A gap of a few cycles (the ESCs apart
- * while the thrust steps) is bridged with the last speed.
+ * a seal monitor into a leak. The speed is rescaled by that step instead, by
+ * SCALE_LIMIT at most. A gap of a few cycles (the ESCs apart while the thrust
+ * steps) is bridged with the last speed.
  *
- * The rescaling is a stopgap, not a calibration: it takes in whatever the
- * rotors did in the cycle the ESCs changed. With every ESC back it eases out
+ * Only the change of ESCs is made up for, not what the rotors did meanwhile:
+ * across the change the speed moves as the ESCs that are in both sets moved.
+ * (An ESC leaves the others just when the rotors do something: going on from
+ * the last speed took the rotors' speeding up at the seal for such a step.)
+ *
+ * The rescaling is a stopgap, not a calibration: the rotors' spread is not
+ * the same when the ESC comes back. With every ESC back it eases out
  * (RELAX_RATE, slow against the loop and the seal monitor), and after a gap
  * too long to bridge it is dropped: there is nothing left to go on from.
  */
@@ -513,6 +518,7 @@ public:
 	static constexpr float BAND = 0.25f;        ///< the ESCs agree within this of their median
 	static constexpr float BRIDGE_TIME = 0.05f; ///< [s] without a speed before there is none
 	static constexpr float RELAX_RATE = 0.02f;  ///< [1/s] the rescaling eases out at, with every ESC in the median
+	static constexpr int MAX_ESCS = 8;          ///< as many ESCs as the speed is taken from
 
 	void reset()
 	{
@@ -549,11 +555,31 @@ public:
 
 		_quiet = 0.f;
 
-		if (std::isfinite(_last) && (used != _used) && (raw > 0.f) && (_last > 0.f)) {
-			_scale = clamp(_last / raw, 1.f - SCALE_LIMIT, 1.f + SCALE_LIMIT);
+		if (count > MAX_ESCS) {
+			count = MAX_ESCS;
+		}
 
-		} else if ((count > 0) && (count <= 8) && (used == static_cast<uint8_t>((1u << count) - 1u)) && (dt > 0.f)) {
+		if (std::isfinite(_last) && (used != _used) && (raw > 0.f) && (_last > 0.f)) {
+			// Going on from the last speed makes up for the change of ESCs, and takes in what the rotors did
+			// since. The ESCs in both sets show what that was.
+			const uint8_t both = used & _used;
+			const float before = medianOver(_before, count, both);
+			float now[MAX_ESCS];
+
+			for (int i = 0; i < count; i++) {
+				now[i] = escs[i].speed;
+			}
+
+			const float after = medianOver(now, count, both);
+			const float moved = ((before > 0.f) && (after > 0.f)) ? after / before : 1.f;
+			_scale = clamp(moved * _last / raw, 1.f - SCALE_LIMIT, 1.f + SCALE_LIMIT);
+
+		} else if ((count > 0) && (used == static_cast<uint8_t>((1u << count) - 1u)) && (dt > 0.f)) {
 			_scale += clamp(1.f - _scale, -RELAX_RATE * dt, RELAX_RATE * dt);
+		}
+
+		for (int i = 0; i < count; i++) {
+			_before[i] = escs[i].speed;
 		}
 
 		_used = used;
@@ -568,10 +594,26 @@ public:
 	float scale() const { return _scale; }
 
 private:
+	/** The median of the ESCs in a set; NaN with none in it. */
+	static float medianOver(const float speeds[], int count, uint8_t set)
+	{
+		float values[MAX_ESCS];
+		int n = 0;
+
+		for (int i = 0; i < count; i++) {
+			if (set & (1u << i)) {
+				values[n++] = speeds[i];
+			}
+		}
+
+		return (n > 0) ? medianOf(values, n) : NAN;
+	}
+
 	float _scale{1.f};
 	uint8_t _used{0};
 	float _last{NAN};
 	float _quiet{0.f};
+	float _before[MAX_ESCS] {};  ///< the ESCs' speeds when the speed was last taken
 };
 
 /**

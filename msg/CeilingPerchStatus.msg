@@ -35,7 +35,9 @@ float32 thrust # [-] [@invalid NaN] Collective thrust setpoint while on attitude
 float32 hover_thrust_ref # [-] [@invalid NaN] Hover thrust the perch's thrusts are fractions of: the climb's, else the hover thrust estimator's
 float32 z_contact # [m] [@invalid NaN] Local position z (NED) when contact was called
 float32 battery_remaining # [@range 0,1] [@invalid -1] Remaining battery charge the module acts on
-float32 rotor_speed_ratio # [-] [@invalid NaN] Mean ESC rotor speed over the speed measured in the climb
+float32 rotor_speed_ratio # [-] [@invalid NaN] Rotor speed (the ESCs' median) over the speed measured in the climb
+uint8 rotor_speed_escs # ESCs the rotor speed is taken from, one bit each (0: no speed)
+float32 rotor_speed_scale # [-] What the ESCs' median is multiplied by to make up for an ESC that left or rejoined it (1: nothing)
 float32 rotor_speed_target # [-] [@invalid NaN] Rotor speed held on the ceiling, as that ratio (NaN: open-loop thrust)
 uint16 topups # [-] Thrust top-ups on the ceiling, after the gap began to open
 bool topup_active # A thrust top-up is on until the gap closes again

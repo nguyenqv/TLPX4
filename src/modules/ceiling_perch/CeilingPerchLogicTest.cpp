@@ -2112,12 +2112,77 @@ TEST(CeilingPerchLogic, RotorSpeedBridgesAFewCyclesAndMakesUpForLittle)
 	escs[0].speed = 2000.f;
 	escs[1].speed = 2000.f;
 	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2000.f);
-	// a change of ESCs that moves the median by a third is not made up for in full
-	escs[0].speed = 3000.f;
-	escs[1].speed = 3000.f;
-	escs[2].speed = 3000.f;
-	escs[3].online = false;
-	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 3000.f * (1.f - RotorSpeed::SCALE_LIMIT), 0.1f);
+	// Changes of ESCs are not made up for without limit: an ESC out with the rotors in two pairs a quarter apart
+	// (10 %), back with them even, out again with them apart (another 10 %).
+	const auto pairsApart = [&escs]() {
+		escs[0].speed = 2000.f;
+		escs[1].speed = 2000.f;
+		escs[2].speed = 2500.f;
+		escs[3].speed = 2500.f;
+	};
+	const auto even = [&escs]() {
+		for (EscReading &esc : escs) {
+			esc.speed = 2250.f;
+		}
+	};
+	rotors.reset();
+	pairsApart();
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2250.f);
+	escs[0].online = false;
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 2250.f, 0.1f);
+	EXPECT_NEAR(rotors.scale(), 0.9f, 1e-4f);
+	even();
+	rotors.update(escs, 4, true, DT);
+	escs[0].online = true;
+	rotors.update(escs, 4, true, DT);
+	EXPECT_NEAR(rotors.scale(), 0.9f, 1e-3f);
+	pairsApart();
+	rotors.update(escs, 4, true, DT);
+	escs[0].online = false;
+	rotors.update(escs, 4, true, DT);
+	EXPECT_FLOAT_EQ(rotors.scale(), 1.f - RotorSpeed::SCALE_LIMIT);
+}
+
+TEST(CeilingPerchLogic, RotorSpeedShowsWhatTheRotorsDidAcrossAChangeOfEscs)
+{
+	// Regression (flown, one perch in fifteen): pulled onto the ceiling the rotors sped up by 11 % within a few
+	// cycles, in which one ESC was off the others. Going on from the last speed took the 11 % for the step of a
+	// changed median: the speed read a tenth low, the unloading was measured as 1.03 and the probe did not run.
+	EscReading escs[4] {{2005.f, 0.f, true}, {1882.f, 0.f, true}, {2005.f, 0.f, true}, {1882.f, 0.f, true}};
+	RotorSpeed rotors;
+	const float before = rotors.update(escs, 4, true, DT);
+	EXPECT_FLOAT_EQ(before, 1943.5f);
+
+	// the rotors 5 % up and one ESC far off them, in one cycle
+	for (EscReading &esc : escs) {
+		esc.speed *= 1.05f;
+	}
+
+	escs[3].speed = 3000.f;
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 1.05f * before, 1.f);
+	EXPECT_EQ(rotors.used(), 0b0111);
+	// further up, and the ESC back with the others
+	escs[0].speed = 1.11f * 2005.f;
+	escs[1].speed = 1.11f * 1882.f;
+	escs[2].speed = 1.11f * 2005.f;
+	escs[3].speed = 1.11f * 1882.f;
+	EXPECT_NEAR(rotors.update(escs, 4, true, DT), 1.11f * before, 1.f);
+	EXPECT_EQ(rotors.used(), 0b1111);
+	EXPECT_NEAR(rotors.scale(), 1.f, 1e-3f);
+
+	// nothing for a few cycles and then another set of ESCs: the same
+	escs[0].speed = 4000.f;
+	escs[1].speed = 1000.f;
+	rotors.update(escs, 4, true, DT);
+	rotors.update(escs, 4, true, DT);
+	escs[0].speed = 1.2f * 2005.f;
+	escs[1].online = false;
+	escs[2].speed = 1.2f * 2005.f;
+	escs[3].speed = 1.2f * 1882.f;
+	const float after = rotors.update(escs, 4, true, DT);
+	EXPECT_EQ(rotors.used(), 0b1101);
+	// by the three ESCs in both sets, whose median went from 1.11 x 2005 to 1.2 x 2005
+	EXPECT_NEAR(after, 1.11f * before * (1.2f / 1.11f), 1.f);
 }
 
 TEST(CeilingPerchLogic, RotorSpeedDropsItsRescalingAfterAGap)
@@ -2145,36 +2210,41 @@ TEST(CeilingPerchLogic, RotorSpeedDropsItsRescalingAfterAGap)
 
 TEST(CeilingPerchLogic, RotorSpeedEasesItsRescalingOutWithEveryEscBack)
 {
-	// An ESC comes back in the cycle the rotors sped up by 2 %: the speed goes on without a step, and the 2 % it
-	// took in ease out over the next seconds, slowly against the speed loop and the seal monitor.
-	EscReading escs[4] {{2000.f, 0.f, true}, {2000.f, 0.f, true}, {2000.f, 0.f, true}, {2000.f, 0.f, true}};
+	// An ESC drops out with the rotors in two pairs 6 % apart (rescaled by 3 %), and comes back with them even:
+	// there is no step to make up for then, and the 3 % stay. They ease out over the next seconds, slowly against
+	// the speed loop and the seal monitor. Regression: they stayed for the rest of the perch.
+	EscReading escs[4] {{2005.f, 0.f, true}, {1882.f, 0.f, true}, {2005.f, 0.f, true}, {1882.f, 0.f, true}};
 	RotorSpeed rotors;
 	rotors.update(escs, 4, true, DT);
 	escs[1].online = false;
-	rotors.update(escs, 4, true, DT);
-	escs[1].online = true;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
 
 	for (EscReading &esc : escs) {
-		esc.speed = 2040.f;
+		esc.speed = 2005.f;
 	}
 
-	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 2000.f);
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
+	escs[1].online = true;
+	EXPECT_FLOAT_EQ(rotors.update(escs, 4, true, DT), 1943.5f);
 	const float after_a_cycle = rotors.update(escs, 4, true, DT);
-	EXPECT_GT(after_a_cycle, 2000.f);
-	EXPECT_LT(after_a_cycle, 2000.f * (1.f + 2.f * RotorSpeed::RELAX_RATE * DT));
+	EXPECT_GT(after_a_cycle, 1943.5f);
+	EXPECT_LT(after_a_cycle, 1943.5f + 2005.f * 2.f * RotorSpeed::RELAX_RATE * DT);
 	float speed = after_a_cycle;
 
-	for (float t = 0.f; t < 1.5f; t += DT) {
+	for (float t = 0.f; t < 2.f; t += DT) {
 		speed = rotors.update(escs, 4, true, DT);
 	}
 
-	EXPECT_FLOAT_EQ(speed, 2040.f);
+	EXPECT_FLOAT_EQ(speed, 2005.f);
 	EXPECT_FLOAT_EQ(rotors.scale(), 1.f);
 	// with one ESC still out it stays: there is nothing to ease it to
+	escs[1].speed = 1882.f;
+	escs[3].speed = 1882.f;
+	rotors.update(escs, 4, true, DT);
 	escs[2].online = false;
-	escs[0].speed = 2140.f;
 	rotors.update(escs, 4, true, DT);
 	const float scale = rotors.scale();
+	EXPECT_GT(scale, 1.02f);
 
 	for (float t = 0.f; t < 1.f; t += DT) {
 		rotors.update(escs, 4, true, DT);

@@ -2056,6 +2056,8 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 	status.battery_remaining = _battery_remaining;
 	status.release_reason = _release_reason;
 	status.rotor_speed_ratio = PX4_ISFINITE(_speed_reference) ? _rotor_speed / _speed_reference : NAN;
+	status.rotor_speed_escs = PX4_ISFINITE(_rotor_speed) ? _rotor_speed_tracker.used() : 0;
+	status.rotor_speed_scale = _rotor_speed_tracker.scale();
 	status.rotor_speed_target = after_contact ? _perch_hold.speedTarget() : NAN;
 	status.topups = after_contact ? _perch_hold.topups() : 0;
 	status.topup_active = after_contact && _perch_hold.topupActive();
