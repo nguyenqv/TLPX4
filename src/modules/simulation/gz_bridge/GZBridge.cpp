@@ -600,6 +600,19 @@ void GZBridge::opticalFlowCallback(const px4::msgs::OpticalFlow &msg)
 	report.quality = msg.quality();
 	report.integration_timespan_us = msg.integration_time_us();
 
+	// injected failures: off publishes nothing; wrong publishes samples of no quality, as over a floor the sensor
+	// cannot read (too dark, too far)
+	_failure_config.update();
+	const failure_injection::Mode failure = _failure_config.mode(failure_injection_s::FAILURE_UNIT_SENSOR_OPTICAL_FLOW, 1);
+
+	if (failure == failure_injection::Mode::Off) {
+		return;
+	}
+
+	if (failure == failure_injection::Mode::Wrong) {
+		report.quality = 0;
+	}
+
 	// Static data
 	device::Device::DeviceId id;
 	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SIMULATION;

@@ -65,6 +65,11 @@ bool FailureTable::isSupported(uint8_t unit, uint8_t type)
 		       || type == failure_injection_s::FAILURE_TYPE_STUCK
 		       || type == failure_injection_s::FAILURE_TYPE_WRONG;  // no target (gz_bridge lidars)
 
+	case failure_injection_s::FAILURE_UNIT_SENSOR_OPTICAL_FLOW:
+		return type == failure_injection_s::FAILURE_TYPE_OK
+		       || type == failure_injection_s::FAILURE_TYPE_OFF
+		       || type == failure_injection_s::FAILURE_TYPE_WRONG;  // no quality: a floor it cannot read (gz_bridge)
+
 	case failure_injection_s::FAILURE_UNIT_SENSOR_GPS:
 	case failure_injection_s::FAILURE_UNIT_SENSOR_AIRSPEED:
 		return type == failure_injection_s::FAILURE_TYPE_OK
