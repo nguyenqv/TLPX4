@@ -75,9 +75,12 @@ public:
 
 private:
 	static constexpr float NO_TARGET_MARGIN{1.f}; ///< [m] beyond the maximum: an injected reading with no target
+	static constexpr float WRONG_READING_DISTANCE{0.06f}; ///< [m] over the minimum: an injected valid reading that is wrong
+	static constexpr hrt_abstime WRONG_READING_INTERVAL{3'000'000}; ///< [us] between two of them
 
 	uORB::PublicationMultiData<distance_sensor_s> _distance_sensor_pub{ORB_ID(distance_sensor)};
 
 	failure_injection::Config _failure_config;
 	failure_injection::Stuck<distance_sensor_s> _stuck;
+	hrt_abstime _wrong_reading_last{0}; ///< [us] time of the last injected wrong reading, or of the last sample without the failure
 };

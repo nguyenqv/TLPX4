@@ -63,7 +63,8 @@ bool FailureTable::isSupported(uint8_t unit, uint8_t type)
 		return type == failure_injection_s::FAILURE_TYPE_OK
 		       || type == failure_injection_s::FAILURE_TYPE_OFF
 		       || type == failure_injection_s::FAILURE_TYPE_STUCK
-		       || type == failure_injection_s::FAILURE_TYPE_WRONG;  // no target (gz_bridge lidars)
+		       || type == failure_injection_s::FAILURE_TYPE_WRONG   // no target (gz_bridge lidars)
+		       || type == failure_injection_s::FAILURE_TYPE_INTERMITTENT;  // now and then one valid reading that is wrong
 
 	case failure_injection_s::FAILURE_UNIT_SENSOR_OPTICAL_FLOW:
 		return type == failure_injection_s::FAILURE_TYPE_OK
