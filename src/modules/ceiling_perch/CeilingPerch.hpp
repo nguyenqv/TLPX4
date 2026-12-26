@@ -48,6 +48,7 @@
 #include <drivers/drv_hrt.h>
 #include <lib/matrix/matrix/math.hpp>
 #include <lib/perf/perf_counter.h>
+#include <lib/systemlib/mavlink_log.h>
 #include <px4_platform_common/atomic.h>
 #include <px4_platform_common/defines.h>
 #include <px4_platform_common/module.h>
@@ -66,6 +67,7 @@
 #include <uORB/topics/failsafe_flags.h>
 #include <uORB/topics/hover_thrust_estimate.h>
 #include <uORB/topics/manual_control_setpoint.h>
+#include <uORB/topics/mavlink_log.h>
 #include <uORB/topics/offboard_control_mode.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/trajectory_setpoint.h>
@@ -147,6 +149,15 @@ private:
 	void endApproach(uint8_t reason, const hrt_abstime now);
 	void enter(Phase phase, const hrt_abstime now);
 	void stop(const char *reason, const hrt_abstime now);
+
+	/** How much a line matters: the console's level, and the ground station's severity. */
+	enum class Notice : uint8_t { Info, Warning, Error };
+
+	/**
+	 * A line of the perch: to the console and the log as it is, and to the ground station as a status text
+	 * with "Perch: " before it. Only from the work queue. What does not fit a status text is cut.
+	 */
+	void say(Notice level, const char *format, ...) __attribute__((format(printf, 3, 4)));
 	void leaveOffboard(const hrt_abstime now);
 
 	void publishOffboardMode(bool position, bool velocity, bool attitude, const hrt_abstime now);
@@ -184,6 +195,8 @@ private:
 	uORB::Publication<trajectory_setpoint_s>      _trajectory_setpoint_pub{ORB_ID(trajectory_setpoint)};
 	uORB::Publication<vehicle_attitude_setpoint_s> _vehicle_attitude_setpoint_pub{ORB_ID(vehicle_attitude_setpoint)};
 	uORB::Publication<vehicle_command_s>          _vehicle_command_pub{ORB_ID(vehicle_command)};
+	orb_advert_t _mavlink_log_pub{nullptr};
+	char _message[sizeof(mavlink_log_s::text)] {};   // "Perch: " and the line, as the ground station gets it
 
 	// Subscriptions
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
