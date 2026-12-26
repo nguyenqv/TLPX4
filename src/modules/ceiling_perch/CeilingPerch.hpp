@@ -338,6 +338,7 @@ private:
 	float _speed_reference{NAN};      ///< rotor speed the hold is a fraction of: the climb's, else the take-off hover's
 	bool _thrust_invalid_reported{false};
 	float _contact_time{NAN};         ///< [s] perch time of contact
+	float _contact_thrust{NAN};       ///< collective thrust at the perch's first contact: what a top-up goes back to
 	float _down_speed_release{NAN};   ///< [m/s] downward speed estimate when the release began
 	float _hover_thrust{NAN};         ///< hover thrust measured in the brake
 	uint8_t _release_attempts{0};

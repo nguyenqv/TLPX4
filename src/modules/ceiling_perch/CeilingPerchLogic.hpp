@@ -1256,8 +1256,12 @@ private:
  * as the gap opens the torque climbs steeply (0.57 of free air at 1 mm) and,
  * on the same throttle, the rotors slow. A leak is called when the measured
  * speed falls short of the reference by more than drop for leak_time. The
- * reference is the speed loop's target, or without one (fixed thrust) a slow
- * average of the measured speed itself. Speeds are fractions of a reference
+ * reference is the speed loop's target. Without one (fixed thrust, or the
+ * thrust on its floor) it is what these rotors have turned at for the thrust
+ * given, on a slow average: for the thrust, because the module changes the
+ * thrust itself, easing down from contact and back from a top-up. Against an
+ * average of the speed alone each of those read as a leak, and as the average
+ * does not follow a shortfall, for good. Speeds are fractions of a reference
  * speed (the climb's).
  */
 class SealMonitor
@@ -1290,13 +1294,23 @@ public:
 		_shortfall = NAN;
 	}
 
+	/** The seal made again (a top-up ended sealed): what the rotors turn at now is the reference without a target. */
+	void rebase()
+	{
+		_average = NAN;
+		_short_since = NAN;
+		_shortfall = NAN;
+	}
+
 	/**
 	 * @param time [s] monotonic time
 	 * @param speed measured rotor speed (fraction of the reference speed); NaN when unknown
-	 * @param target speed the loop holds (same units); NaN on fixed thrust
+	 * @param target speed the loop holds (same units); NaN without one
+	 * @param load what the thrust given turns the rotors at, up to a factor: the square root of the thrust, lagged
+	 *             as the motors lag. Used without a target; NaN when not known (the speed alone is averaged then)
 	 * @return true while a leak is seen
 	 */
-	bool update(float time, float speed, float target)
+	bool update(float time, float speed, float target, float load = NAN)
 	{
 		const float dt = std::isfinite(_last_time) ? (time - _last_time) : 0.f;
 		_last_time = time;
@@ -1307,14 +1321,16 @@ public:
 			return false;
 		}
 
+		const float per_load = (std::isfinite(load) && (load > 0.f)) ? load : 1.f;
+		const float speed_for_load = speed / per_load;
 		float reference = target;
 
 		if (!std::isfinite(target)) {
 			if (!std::isfinite(_average)) {
-				_average = speed;
+				_average = speed_for_load;
 			}
 
-			reference = _average;
+			reference = _average * per_load;
 		}
 
 		_shortfall = reference - speed;
@@ -1329,9 +1345,9 @@ public:
 			_short_since = NAN;
 
 			// the average follows only while there is no shortfall, so a leak cannot drag it down
-			if (dt > 0.f) {
+			if ((dt > 0.f) && std::isfinite(_average)) {
 				const float alpha = dt / (_config.average_time + dt);
-				_average += alpha * (speed - _average);
+				_average += alpha * (speed_for_load - _average);
 			}
 		}
 
@@ -1519,6 +1535,7 @@ public:
 		EVENT_THRUST_INVALID = 1 << 11, ///< the hold came out not a number: the last thrust that held is kept
 		EVENT_SPEED_BACK = 1 << 12, ///< ESC telemetry back: the loop takes over from the thrust held
 		EVENT_TOPUP_DOWN = 1 << 13, ///< a top-up began: the vehicle moving down
+		EVENT_FLOOR_HOLD = 1 << 14, ///< the thrust is on its floor: the speed it gives is the target from here
 	};
 
 	// Speed loop. Thrust goes with the square of rotor speed, so in hover fractions it rises twice as fast as the
@@ -1549,7 +1566,11 @@ public:
 	// PERCH_TOP_OFF a few millimetres off. More is not an offset: under DETACH_GAP, so that a vehicle hanging
 	// off the ceiling is never taken for one that reads sealed
 	static constexpr float GAP_BASELINE_MAX = 0.008f; ///< [m]
-	static constexpr float FLOOR_TIME = 0.5f;         ///< [s] the loop asking for less than the floor: the probe ends
+	static constexpr float FLOOR_TIME = 0.5f;         ///< [s] the loop asking for less than the floor: its speed is the target
+	// The target taken on the floor is this over the speed the floor gives, so that the loop holds a little over the
+	// floor and not on it: on it, it cannot tell its own target from one it is kept from
+	static constexpr float FLOOR_TARGET_MARGIN = 0.01f; ///< [speed fraction]
+	static constexpr float MOTOR_LAG = 0.05f;         ///< [s] the rotors' speed following the thrust, for the seal monitor
 	static constexpr float DETACH_GAP = 0.01f;        ///< [m] gap that means the top has left the ceiling
 	// While a top-up pulls the vehicle back the gap (read late, at the sensor's rate) can pass DETACH_GAP on a slip
 	// it recovers; beyond this the ceiling's pull is spent
@@ -1604,6 +1625,7 @@ public:
 		_floor_bound = false;
 		_floor_since = NAN;
 		_loop_active = false;
+		_thrust_lagged = NAN;
 		_unload_sum = 0.f;
 		_unload_count = 0;
 		_unload = NAN;
@@ -1655,6 +1677,14 @@ public:
 		const bool closed_loop = std::isfinite(_speed_target);
 		const bool speed_valid = std::isfinite(in.speed);
 		const bool gap_read = in.gap_valid && std::isfinite(in.gap);
+		const float floor = (_config.floor > THRUST_MIN) ? ((_config.floor < THRUST_MAX) ? _config.floor : THRUST_MAX)
+				    : THRUST_MIN;
+
+		// the thrust as the rotors have followed it by now
+		if (std::isfinite(in.thrust)) {
+			_thrust_lagged = std::isfinite(_thrust_lagged) ? _thrust_lagged + (in.thrust - _thrust_lagged) * dt / (MOTOR_LAG + dt)
+					 : in.thrust;
+		}
 
 		if (gap_read) {
 			_gap_filtered = std::isfinite(_gap_filtered) ? _gap_filtered + (in.gap - _gap_filtered) * dt / (GAP_FILTER_TIME + dt)
@@ -1720,8 +1750,11 @@ public:
 		}
 
 		_loop_active = closed_loop && speed_valid;
+		// what the hold comes to once it has eased back: telemetry lost in the ease holds this, not the ease's thrust
+		const float hold_settled = hold;
 
-		// back from a release that did not let go: ease from its thrust
+		// back from a release that did not let go, or from a top-up with no speed loop to bring it back: ease from
+		// that thrust
 		if (std::isfinite(_resume_time)) {
 			if (t - _resume_time < RAMP_TIME) {
 				hold = _resume_thrust + (hold - _resume_thrust) * ease((t - _resume_time) / RAMP_TIME);
@@ -1737,8 +1770,10 @@ public:
 
 		if ((t > START_DELAY) && !_topup_active && !std::isfinite(_resume_time)) {
 			// On the floor the thrust is fixed and the rotors turn faster than the target: a leak shows against
-			// their own slow average then, as on a fixed thrust, not against a target they are well above.
-			const bool leak = _seal_monitor.update(t, in.speed, _floor_bound ? NAN : _speed_target);
+			// what they turn at for their thrust then, as on a fixed thrust, not against a target they are well above.
+			const float load = (std::isfinite(_thrust_lagged) && (_thrust_lagged > UNLOAD_MIN_THRUST))
+					   ? std::sqrt(_thrust_lagged) : NAN;
+			const bool leak = _seal_monitor.update(t, in.speed, _floor_bound ? NAN : _speed_target, load);
 			leak_start = leak && !_leak_active;
 			_leak_active = leak;
 
@@ -1805,10 +1840,14 @@ public:
 				_speed_target = _speed_probe.update(t, _speed_target, true);
 				_events |= EVENT_PROBE_FOUND;
 
-			} else if (closed_loop) {
-				_speed_target = (_speed_target + TOPUP_STEP < 1.f) ? _speed_target + TOPUP_STEP : 1.f;
+			} else if (closed_loop && (_loop_ran || speed_valid)) {
+				// never down: on the floor the target can stand over the climb's speed
+				const float most = (targetMax() > _speed_target) ? targetMax() : _speed_target;
+				_speed_target = (_speed_target + TOPUP_STEP < most) ? _speed_target + TOPUP_STEP : most;
 
 			} else {
+				// no speed loop, or one that has had no speed since contact: a target nothing is held to raises
+				// nothing, the thrust does
 				_hold_step = (_hold_step + TOPUP_STEP_THRUST < HOLD_STEP_MAX) ? _hold_step + TOPUP_STEP_THRUST : HOLD_STEP_MAX;
 				_hold_step_decay = (_open_loop_topups == 0) ? HOLD_STEP_DECAY : 0.5f * _hold_step_decay;
 				_open_loop_topups++;
@@ -1819,14 +1858,28 @@ public:
 		} else if (closed_loop && !_topup_active && speed_valid) {
 			const bool was_probing = _speed_probe.probing();
 
-			if (was_probing && std::isfinite(_floor_since) && (t - _floor_since >= FLOOR_TIME)) {
-				// The thrust is on its floor: a lower target changes nothing, no leak would follow, and the seal
-				// monitor would compare with a speed the rotors are far above. The probe ends on the speed the
-				// floor gives.
+			if (std::isfinite(_floor_since) && (t - _floor_since >= FLOOR_TIME)) {
+				// The thrust is on its floor, the rotors turning faster than the target on the least the hold may
+				// give (a ceiling that unloads them more than the target allows for). A target they are over holds
+				// nothing: no leak shows against it, a top-up that raises it raises no thrust, and a probe lowering
+				// it changes nothing. So the speed the floor gives is the target from here, a little over it, and
+				// the loop runs from the floor's thrust. The probe, if it ran, ends there.
 				_speed_probe.stop();
-				_speed_target = (in.speed > _speed_target) ? ((in.speed < 1.f) ? in.speed : 1.f) : _speed_target;
+				const float on_floor = in.speed + FLOOR_TARGET_MARGIN;
+
+				// (not held to targetMax(): it is the speed the rotors do turn at, on the least thrust there is)
+				if (on_floor > _speed_target) {
+					_speed_target = on_floor;
+				}
+
 				_ramp_start = t;
 				_ramp_speed = in.speed;
+				_integrator = clamp(floor - _config.hold, -INTEGRATOR_LIMIT, INTEGRATOR_LIMIT);
+				_floor_since = NAN;
+
+				if (!was_probing) {
+					_events |= EVENT_FLOOR_HOLD;
+				}
 
 			} else {
 				_speed_target = _speed_probe.update(t, _speed_target, false);
@@ -1848,7 +1901,10 @@ public:
 		bool resealed = false;
 
 		if (_topup_active) {
-			const bool closed = gap_read && (in.gap - _gap_baseline < RESEAL_GAP);
+			// under the gap that starts a top-up, by half of it where that is the less: a reading between the two
+			// ended the top-up as sealed and began the next
+			const float reseal_gap = ((topup_gap > 0.f) && (0.5f * topup_gap < RESEAL_GAP)) ? 0.5f * topup_gap : RESEAL_GAP;
+			const bool closed = gap_read && (in.gap - _gap_baseline < reseal_gap);
 			// Sealed, the rotors turn faster than in free air on the same thrust, by the unloading measured; open,
 			// as in free air. Nearer the first than the second on the thrust they are given now, they show the
 			// seal back when the sensor cannot: no reading this close, or a gap read that is not there
@@ -1887,17 +1943,27 @@ public:
 				if (gap_read && !closed && std::isfinite(_gap_filtered) && (_gap_filtered > _gap_baseline)) {
 					_gap_baseline = (_gap_filtered < GAP_BASELINE_MAX) ? _gap_filtered : GAP_BASELINE_MAX;
 				}
+
+				// seen sealed: what the rotors turn at from here is what a seal has them turn at
+				if (_events & EVENT_RESEALED) {
+					_seal_monitor.rebase();
+				}
 			}
 
 			hold = (hold > _thrust_contact) ? hold : _thrust_contact;
+
+			// With the speed loop the thrust comes back down on the rotors' speed. Without it (no telemetry) it
+			// stepped from the top-up's thrust to the hold in one cycle, a third of hover: eased, as after contact.
+			if (ended && !(closed_loop && speed_valid)) {
+				_resume_time = t;
+				_resume_thrust = hold;
+			}
 
 		} else if (gap_read && std::isfinite(_gap_filtered) && (_gap_filtered < _gap_baseline)) {
 			// the sensor reads less than the offset taken: it was not all offset
 			_gap_baseline = (_gap_filtered > 0.f) ? _gap_filtered : 0.f;
 		}
 
-		const float floor = (_config.floor > THRUST_MIN) ? ((_config.floor < THRUST_MAX) ? _config.floor : THRUST_MAX)
-				    : THRUST_MIN;
 		float thrust = clamp(hold, floor, THRUST_MAX);
 		// the speed loop asking for less than the floor (not the thrust easing back from a release)
 		_floor_bound = !_topup_active && !std::isfinite(_resume_time) && std::isfinite(loop_hold) && (loop_hold < floor);
@@ -1917,7 +1983,9 @@ public:
 		}
 
 		if (!_topup_active) {
-			_last_thrust = thrust;
+			// easing back, the thrust it eases to
+			_last_thrust = (std::isfinite(_resume_time) && std::isfinite(hold_settled)) ? clamp(hold_settled, floor, THRUST_MAX)
+				       : thrust;
 		}
 
 		if (resealed && closed_loop) {
@@ -1953,6 +2021,22 @@ public:
 
 	/** Whether the detachment of the last update was called on the gap, not on the fall. */
 	bool detachedByGap() const { return _detach_detector.byGap(); }
+
+	/**
+	 * The most the speed target may be: the climb's speed, or what the thrust at contact turns sealed rotors at
+	 * where that is more (a ceiling that unloads them much: on the thrust floor they already turn faster than the
+	 * climb's).
+	 */
+	float targetMax() const
+	{
+		if (std::isfinite(_unload) && std::isfinite(_config.climb_thrust) && (_config.climb_thrust > 0.f)
+		    && std::isfinite(_thrust_contact) && (_thrust_contact > 0.f)) {
+			const float sealed = _unload * std::sqrt(_thrust_contact / _config.climb_thrust);
+			return (sealed > 1.f) ? sealed : 1.f;
+		}
+
+		return 1.f;
+	}
 
 	bool topupActive() const { return _topup_active; }
 	uint16_t topups() const { return _topups; }
@@ -2020,6 +2104,7 @@ private:
 	int _open_loop_topups{0};
 	bool _floor_bound{false}; ///< the speed loop asked for less than the floor at the last update
 	float _floor_since{NAN};  ///< [s] since when
+	float _thrust_lagged{NAN}; ///< [hover fractions] the thrust as the rotors have followed it
 	bool _loop_active{false}; ///< the speed loop set the thrust at the last update
 	float _unload_sum{0.f};
 	int _unload_count{0};

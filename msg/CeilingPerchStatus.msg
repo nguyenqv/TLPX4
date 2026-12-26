@@ -41,7 +41,7 @@ float32 rotor_speed_scale # [-] What the ESCs' median is multiplied by to make u
 float32 rotor_speed_target # [-] [@invalid NaN] Rotor speed held on the ceiling, as that ratio (NaN: open-loop thrust)
 uint16 topups # [-] Thrust top-ups on the ceiling, after the gap began to open
 bool topup_active # A thrust top-up is on until the gap closes again
-float32 rotor_speed_shortfall # [-] [@invalid NaN] Rotor speed below the speed held while perched (on fixed thrust, below its slow average); above PERCH_SEAL_DROP the seal leaks
+float32 rotor_speed_shortfall # [-] [@invalid NaN] Rotor speed below the speed held while perched (on a fixed thrust or the thrust floor, below what they have turned at for their thrust); above PERCH_SEAL_DROP the seal leaks
 uint16 seal_leaks # [-] Leaks seen from the rotor speed while perched
 uint8 probe_state # Lowest holding speed probe
 uint8 PROBE_OFF = 0 # Not probing (disabled, or no speed loop)

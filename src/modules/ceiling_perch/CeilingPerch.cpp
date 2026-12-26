@@ -628,6 +628,7 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_speed_reference = NAN;
 		_thrust_invalid_reported = false;
 		_contact_time = NAN;
+		_contact_thrust = NAN;
 		_down_speed_release = NAN;
 		_hover_thrust = NAN;
 		_release_attempts = 0;
@@ -1265,7 +1266,16 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 	config.probe_min = _param_perch_spd_min.get();
 	config.climb_thrust = PX4_ISFINITE(reference.thrust) ? reference.thrust / _hover_thrust_ref : NAN;
 
-	const float thrust_contact = PX4_ISFINITE(_collective_thrust) ? _collective_thrust / _hover_thrust_ref : NAN;
+	// The thrust at contact is what a top-up goes back to, and what the hold eases down from. Perching on again
+	// from the catch, the thrust of the moment is what the vehicle hung on, under 0.8 of hover: a top-up to that
+	// pulled nothing back. So never less than the thrust that pressed it on the first time.
+	if (!PX4_ISFINITE(_contact_thrust)) {
+		_contact_thrust = _collective_thrust;
+	}
+
+	const float thrust_pressed = (PX4_ISFINITE(_contact_thrust) && PX4_ISFINITE(_collective_thrust))
+				     ? math::max(_collective_thrust, _contact_thrust) : _collective_thrust;
+	const float thrust_contact = PX4_ISFINITE(thrust_pressed) ? thrust_pressed / _hover_thrust_ref : NAN;
 	const float speed_contact = PX4_ISFINITE(_speed_reference) ? _rotor_speed / _speed_reference : NAN;
 	_perch_hold.start(config, thrust_contact, speed_contact);
 
@@ -1396,6 +1406,11 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 
 	if (events & PerchHold::EVENT_PROBE_START) {
 		say(Notice::Info, "probing for the lowest holding speed from %.3f", (double)_perch_hold.speedTarget());
+	}
+
+	if (events & PerchHold::EVENT_FLOOR_HOLD) {
+		say(Notice::Info, "holding on the lowest thrust (%.2f of hover): rotors at %.3f of the climb's", (double)in.thrust,
+		    (double)_perch_hold.speedTarget());
 	}
 
 	if (events & PerchHold::EVENT_PROBE_FLOOR) {
@@ -2329,8 +2344,12 @@ measured attitude, so the rate integrators do not wind up. With ESC speed
 telemetry it holds the rotors' speed (the median of the ESCs that report a
 fresh one and agree) at PERCH_SPD_HOLD of the speed measured in the steady
 climb, else in the take-off hover; without that speed it says why and holds
-the thrust. A gap above PERCH_TOPUP_GAP, or the rotors slowing PERCH_SEAL_DROP
-below the held speed, tops the thrust up until it seals again, 2 s at most.
+the thrust. Where the ceiling unloads the rotors so much that they turn faster
+than PERCH_SPD_HOLD on the least thrust the hold gives (PERCH_REL_FRAC and
+0.03), it holds the speed that thrust gives. A gap above PERCH_TOPUP_GAP, or
+the rotors slowing PERCH_SEAL_DROP below the held speed (on a fixed thrust:
+below what they have turned at for their thrust), tops the thrust up until it
+seals again, 2 s at most.
 The vehicle is taken to have come off when it moves down at 0.3 m/s for 0.1 s,
 or when three upward readings in a row show a gap (one, with the vehicle
 moving down or the rotors slowing). Its downward speed is the estimate's less

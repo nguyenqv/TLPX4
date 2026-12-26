@@ -632,6 +632,7 @@ struct HoldRun {
 	int speed_back_events{0};
 	int topup_timeouts{0};
 	int invalid_events{0};
+	int floor_holds{0};
 	float gap_offset{0.f}; // [m] the upward sensor reads this much more than the gap (PERCH_TOP_OFF off)
 
 	void start(const PerchHold::Config &config)
@@ -661,6 +662,7 @@ struct HoldRun {
 			speed_back_events += (hold.events() & PerchHold::EVENT_SPEED_BACK) ? 1 : 0;
 			topup_timeouts += (hold.events() & PerchHold::EVENT_TOPUP_TIMEOUT) ? 1 : 0;
 			invalid_events += (hold.events() & PerchHold::EVENT_THRUST_INVALID) ? 1 : 0;
+			floor_holds += (hold.events() & PerchHold::EVENT_FLOOR_HOLD) ? 1 : 0;
 			plant.step(DT, thrust, push);
 			t += DT;
 		}
@@ -1105,7 +1107,9 @@ TEST(CeilingPerchLogic, HoldNeverUnderItsFloor)
 	}
 
 	EXPECT_GE(lowest, 0.5f);
-	EXPECT_NEAR(run.thrust, 0.5f, 1e-4f);
+	// on the floor, or a little over it: the target has become the speed the floor gives and a hundredth more
+	EXPECT_NEAR(run.thrust, 0.5f, 0.02f);
+	EXPECT_NEAR(run.hold.speedTarget(), 1.2f * std::sqrt(0.5f) + PerchHold::FLOOR_TARGET_MARGIN, 0.005f);
 	EXPECT_EQ(run.detached, 0);
 	// On the floor the rotors turn well above the target (1.2 * sqrt(0.5) against 0.6). Regression: the seal
 	// monitor went on comparing with the target, and a leak had a quarter of the speed to fall before it showed.
@@ -1136,8 +1140,8 @@ TEST(CeilingPerchLogic, HoldEndsTheProbeWhereTheThrustIsOnItsFloor)
 
 	EXPECT_EQ(run.hold.probeState(), SpeedProbe::State::Done);
 	EXPECT_FALSE(std::isfinite(run.hold.probeFound()));
-	// the speed the floor gives, 1.2 * sqrt(0.5)
-	EXPECT_NEAR(run.hold.speedTarget(), 1.2f * std::sqrt(0.5f), 0.01f);
+	// the speed the floor gives, 1.2 * sqrt(0.5), and a hundredth more
+	EXPECT_NEAR(run.hold.speedTarget(), 1.2f * std::sqrt(0.5f) + PerchHold::FLOOR_TARGET_MARGIN, 0.005f);
 	EXPECT_GE(lowest, 0.5f);
 	EXPECT_EQ(run.hold.topups(), 0);
 	EXPECT_EQ(run.detached, 0);
@@ -2954,4 +2958,254 @@ TEST(CeilingPerchLogic, ApproachCaughtUnderTheCeilingAndNeverUnderTheFloor)
 	EXPECT_FLOAT_EQ(approachCatchHeight(-0.1f, -0.27f, catch_gap, false, NAN, 0.f, true), -0.1f);
 	// a start height that is not a number changes nothing
 	EXPECT_FLOAT_EQ(approachCatchHeight(-2.f, NAN, catch_gap, false, NAN, NAN, false), -2.f);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The second audit's WP10: leaks that are not there, and top-ups that raise nothing
+
+TEST(CeilingPerchLogic, SealMonitorGoesByTheSpeedForTheThrust)
+{
+	// Fixed thrust with telemetry: the thrust eases from contact's 1.2 of hover to 0.8 in a second, and the rotors,
+	// unloaded 1.1 times, slow with it. Told the thrust, the monitor sees no leak. Regression: it averaged the
+	// speed alone, the slowing read as a shortfall, and its average does not follow a shortfall.
+	SealMonitor by_thrust;
+	SealMonitor by_speed;
+	bool leak_by_thrust = false;
+	bool leak_by_speed = false;
+	float lagged = 1.2f;
+
+	for (float t = 0.3f; t < 20.f; t += DT) {
+		const float thrust = (t < 1.f) ? 1.2f - 0.4f * t : 0.8f;
+		lagged += (thrust - lagged) * DT / (0.05f + DT);
+		const float speed = 1.1f * std::sqrt(lagged);
+		leak_by_thrust |= by_thrust.update(t, speed, NAN, std::sqrt(lagged));
+		leak_by_speed |= by_speed.update(t, speed, NAN);
+	}
+
+	EXPECT_FALSE(leak_by_thrust);
+	EXPECT_NEAR(by_thrust.shortfall(), 0.f, 1e-3f);
+	EXPECT_TRUE(leak_by_speed); // what it did before, and still does when it is not told the thrust
+
+	// a leak is still one: the rotors 4 % slower on the same thrust
+	bool leak = false;
+
+	for (float t = 20.f; t < 20.5f; t += DT) {
+		leak |= by_thrust.update(t, 0.96f * 1.1f * std::sqrt(0.8f), NAN, std::sqrt(0.8f));
+	}
+
+	EXPECT_TRUE(leak);
+
+	// and the seal made again is the reference from there
+	by_thrust.rebase();
+	leak = false;
+
+	for (float t = 20.5f; t < 25.f; t += DT) {
+		leak |= by_thrust.update(t, 0.96f * 1.1f * std::sqrt(0.8f), NAN, std::sqrt(0.8f));
+	}
+
+	EXPECT_FALSE(leak);
+}
+
+TEST(CeilingPerchLogic, HoldOnFixedThrustWithTelemetryCallsNoLeakOnItsOwnThrust)
+{
+	// PERCH_SPD_HOLD 0 with ESC telemetry. Flown before the fix: 44 "seal leaking" top-ups in a 16 s perch.
+	HoldRun run;
+	run.start(speedHold(NAN));
+	run.run(30.f);
+	EXPECT_EQ(run.hold.topups(), 0);
+	EXPECT_EQ(run.hold.sealLeaks(), 0);
+	EXPECT_NEAR(run.thrust, 0.8f, 1e-3f);
+
+	// a bump (0.8 of hover holds against 0.35 of the weight: twice the usual push): topped up, sealed again, and
+	// that is all
+	run.run(run.t + BUMP_TIME, 2.f * BUMP);
+	run.run(run.t + 20.f);
+	EXPECT_GE(run.hold.topups(), 1);
+	EXPECT_LE(run.hold.topups(), 2);
+	EXPECT_EQ(run.detached, 0);
+
+	// and a leak is still seen: the seal gone from the rotors
+	const int leaks = run.hold.sealLeaks();
+	run.plant.unload = 1.f;
+	run.run(run.t + 0.3f);
+	EXPECT_GT(run.hold.sealLeaks(), leaks);
+}
+
+TEST(CeilingPerchLogic, HoldOnItsFloorTakesTheSpeedTheFloorGivesForItsTarget)
+{
+	// A ceiling that unloads the rotors 1.5 times: on the least thrust the hold may give, 0.48 of hover, they turn
+	// at 1.04 of the climb's speed, over the 0.85 held. Regression: the target stayed where nothing was held to
+	// it, the monitor fell back on its own average, a bump set off top-up after top-up (34 in a minute), each
+	// raising a target that could not go over 1 and so raised no thrust.
+	HoldRun run;
+	run.plant.unload = 1.5f;
+	PerchHold::Config config = speedHold(0.85f);
+	config.floor = 0.48f;
+	run.start(config);
+	run.run(10.f);
+	const float floor_speed = 1.5f * std::sqrt(0.48f);
+	EXPECT_EQ(run.floor_holds, 1);
+	EXPECT_NEAR(run.hold.speedTarget(), floor_speed + PerchHold::FLOOR_TARGET_MARGIN, 0.005f);
+	EXPECT_GT(run.hold.targetMax(), floor_speed + 0.2f);
+	EXPECT_GE(run.thrust, 0.48f);
+	EXPECT_LT(run.thrust, 0.51f);
+	EXPECT_EQ(run.hold.topups(), 0);
+
+	// a bump: a top-up or two, and the hold is over the floor for it
+	run.run(run.t + BUMP_TIME, BUMP);
+	run.run(run.t + 60.f);
+	EXPECT_GE(run.hold.topups(), 1);
+	EXPECT_LE(run.hold.topups(), 2);
+	EXPECT_EQ(run.detached, 0);
+	EXPECT_GT(run.hold.speedTarget(), floor_speed + PerchHold::FLOOR_TARGET_MARGIN + 0.5f * PerchHold::TOPUP_STEP);
+	EXPECT_GT(run.thrust, 0.49f);
+	EXPECT_EQ(run.floor_holds, 1);
+
+	// the seal gone from the rotors shows against the target now
+	const int leaks = run.hold.sealLeaks();
+	run.plant.unload = 1.f;
+	run.run(run.t + 0.3f);
+	EXPECT_GT(run.hold.sealLeaks(), leaks);
+}
+
+TEST(CeilingPerchLogic, HoldTargetMayStandOverTheClimbsSpeedOnlyWhereTheRotorsUnloadThatMuch)
+{
+	// not known yet: the climb's speed
+	PerchHold fresh;
+	fresh.start(speedHold(0.85f), CONTACT_THRUST, 1.2f);
+	EXPECT_FLOAT_EQ(fresh.targetMax(), 1.f);
+
+	// unloaded 1.2 times, contact at 1.2 of hover: sealed, that thrust turns them at 1.2 * sqrt(1.2)
+	HoldRun run;
+	run.start(speedHold(0.85f));
+	run.run(5.f);
+	EXPECT_NEAR(run.hold.targetMax(), 1.2f * std::sqrt(CONTACT_THRUST), 0.03f);
+
+	// top-ups raise the target, never past it and never down
+	for (int i = 0; i < 40; i++) {
+		run.run(run.t + BUMP_TIME, BUMP);
+		run.run(run.t + 4.f);
+	}
+
+	EXPECT_LE(run.hold.speedTarget(), run.hold.targetMax() + 1e-4f);
+	EXPECT_GT(run.hold.speedTarget(), 0.85f);
+}
+
+TEST(CeilingPerchLogic, HoldTopUpsRaiseTheThrustWhenTheLoopHasHadNoSpeed)
+{
+	// A speed to hold, and no rotor speed since contact (telemetry lost in the creep). Regression: the top-ups
+	// raised the target, which nothing was held to, and the thrust stayed where it was however often it leaked.
+	HoldRun run;
+	run.start(speedHold(0.85f));
+	run.run(5.f, 0.f, false);
+	EXPECT_NEAR(run.thrust, 0.8f, 1e-3f);
+
+	for (int i = 0; i < 2; i++) {
+		run.run(run.t + BUMP_TIME, 2.f * BUMP, false);
+		run.run(run.t + 4.f, 0.f, false);
+	}
+
+	EXPECT_GE(run.hold.topups(), 2);
+	EXPECT_GT(run.hold.holdStep(), 0.03f);
+	EXPECT_GT(run.thrust, 0.83f);
+	EXPECT_FLOAT_EQ(run.hold.speedTarget(), 0.85f);
+}
+
+TEST(CeilingPerchLogic, HoldEasesBackFromATopUpWithoutTheSpeedLoop)
+{
+	// No telemetry: the top-up ends and the thrust goes back to the hold. Regression: in one cycle, 0.4 of hover
+	// on a seal just made again; with the speed loop it comes back over a second.
+	HoldRun run;
+	run.start(speedHold(NAN));
+	run.run(5.f, 0.f, false);
+	run.run(run.t + BUMP_TIME, 2.f * BUMP, false);
+	float last = run.thrust;
+	float largest_fall = 0.f;
+	float highest = 0.f;
+
+	for (float until = run.t + DT; until < 15.f; until += DT) {
+		run.run(until, 0.f, false);
+		largest_fall = (last - run.thrust > largest_fall) ? last - run.thrust : largest_fall;
+		highest = (run.thrust > highest) ? run.thrust : highest;
+		last = run.thrust;
+	}
+
+	ASSERT_EQ(run.hold.topups(), 1);
+	EXPECT_NEAR(highest, CONTACT_THRUST, 1e-3f); // it did top up to contact's thrust
+	EXPECT_LT(largest_fall, 0.02f);
+	EXPECT_NEAR(run.thrust, 0.8f + run.hold.holdStep(), 1e-3f);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldTakesTheOffsetWhereTheTopUpGapIsSmall)
+{
+	// PERCH_TOPUP_GAP 1 mm and a sensor that reads 1.5 mm sealed. Regression: 1.5 mm was over the gap that starts
+	// a top-up and under the 2 mm that ends one as sealed, so the offset was never taken: 96 top-ups in 30 s.
+	PerchHold hold;
+	PerchHold::Config config{};
+	config.hold = 0.8f;
+	config.topup_gap = 0.001f;
+	hold.start(config, CONTACT_THRUST, NAN);
+	PerchHold::Input in{};
+	in.thrust = 0.8f;
+	in.gap_new = true;
+	in.gap_valid = true;
+	in.gap = 0.0015f;
+	in.down_speed_valid = true;
+	bool detached = false;
+
+	for (in.time = 0.f; in.time < 30.f; in.time += DT) {
+		hold.update(in);
+		detached |= (hold.events() & PerchHold::EVENT_DETACHED) != 0;
+	}
+
+	EXPECT_EQ(hold.topups(), 1);
+	EXPECT_NEAR(hold.gapBaseline(), 0.0015f, 1e-4f);
+	EXPECT_FALSE(detached);
+}
+
+TEST(CeilingPerchLogic, HoldKeepsTheLoopsThrustWhenTelemetryGoesWhileEasingBack)
+{
+	// A release that did not let go (0.7 s on 0.46 of hover, which this seal holds); the hold eases back, and
+	// 0.2 s into that the telemetry is lost. Regression: "the last thrust" was the ease's own, near the release's,
+	// and the hold stayed there.
+	HoldRun run;
+	run.start(speedHold(0.95f));
+	run.run(10.f);
+	const float before = run.thrust;
+	ASSERT_NEAR(before, 0.63f, 0.02f);
+
+	for (int i = 0; i < 70; i++) {
+		run.plant.step(DT, 0.46f);
+		run.t += DT;
+	}
+
+	ASSERT_FLOAT_EQ(run.plant.gap, 0.f);
+	run.hold.resume(run.t, 0.46f);
+	run.run(run.t + 0.2f);
+	run.run(30.f, 0.f, false);
+	EXPECT_NEAR(run.thrust, before, 0.04f);
+	EXPECT_EQ(run.detached, 0);
+}
+
+TEST(CeilingPerchLogic, HoldTakesTheSealMadeAgainForItsReference)
+{
+	// Fixed thrust with telemetry. The vehicle is knocked and seats a little differently: the rotors turn 5 % slower
+	// than before on the same thrust, and stay so. A leak, a top-up, the gap read closed: sealed again. What they
+	// turn at now is what this seal has them turn at. Without that the shortfall stood, and since the average does
+	// not follow a shortfall, every return from a top-up was the next leak.
+	HoldRun run;
+	run.start(speedHold(NAN));
+	run.run(10.f);
+	ASSERT_EQ(run.hold.topups(), 0);
+	run.plant.unload = 1.14f;
+	run.run(40.f);
+	EXPECT_EQ(run.hold.topups(), 1);
+	EXPECT_EQ(run.hold.sealLeaks(), 1);
+	EXPECT_EQ(run.detached, 0);
+
+	// and from there a leak is one again
+	run.plant.unload = 1.f;
+	run.run(run.t + 0.3f);
+	EXPECT_EQ(run.hold.sealLeaks(), 2);
 }
