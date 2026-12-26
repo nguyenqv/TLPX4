@@ -214,15 +214,98 @@ TEST(CeilingPerchLogic, DetachNotWhileAttached)
 	DetachDetector detector;
 
 	for (float t = 0.f; t < 10.f; t += DT) {
-		EXPECT_FALSE(detector.update(t, false, 0.f, 0.f));
+		EXPECT_FALSE(detector.update(t, false, false, 0.f, 0.f, false));
 	}
 }
 
-TEST(CeilingPerchLogic, DetachWhenTheSensorReadsAGap)
+TEST(CeilingPerchLogic, DetachWhenTheSensorReadsAGapForLong)
 {
+	// a sensor at 30 Hz reading 12 mm from 1 s on: not on the first reading, nor before 0.1 s of them
 	DetachDetector detector;
-	EXPECT_FALSE(detector.update(0.f, true, 0.008f, 0.f)); // within the threshold: noise near the minimum range
-	EXPECT_TRUE(detector.update(DT, true, 0.012f, 0.f));
+	float t_detach = NAN;
+	float next_reading = 0.f;
+	int readings_open = 0;
+
+	for (float t = 0.f; t < 2.f; t += DT) {
+		const bool reading = t >= next_reading;
+		const float gap = (t >= 1.f) ? 0.012f : 0.008f; // 8 mm: within the threshold, noise near the minimum range
+
+		if (reading) {
+			next_reading += 1.f / 30.f;
+			readings_open += (t >= 1.f) ? 1 : 0;
+		}
+
+		if (detector.update(t, reading, true, gap, 0.f, false)) {
+			t_detach = t;
+			break;
+		}
+	}
+
+	ASSERT_TRUE(std::isfinite(t_detach));
+	EXPECT_GE(readings_open, 3);
+	EXPECT_GE(t_detach, 1.1f);
+	EXPECT_LT(t_detach, 1.2f);
+	EXPECT_TRUE(detector.byGap());
+}
+
+TEST(CeilingPerchLogic, NoDetachOnOneWrongReading)
+{
+	// A VL53L1X 15 mm under the top reads nothing sealed. Every 3 s it gives one valid reading, of 60 mm: for the
+	// 33 ms until its next reading that is all the module has. It is not a detachment.
+	DetachDetector detector;
+	float next_reading = 0.f;
+	int reading_number = 0;
+	bool wrong = false;
+
+	for (float t = 0.f; t < 60.f; t += DT) {
+		const bool reading = t >= next_reading;
+
+		if (reading) {
+			next_reading += 1.f / 30.f;
+			wrong = (++reading_number % 90) == 0;
+		}
+
+		EXPECT_FALSE(detector.update(t, reading, wrong, wrong ? 0.06f : NAN, 0.f, false)) << "at " << t;
+	}
+
+	EXPECT_GT(reading_number, 1700);
+}
+
+TEST(CeilingPerchLogic, DetachOnOneReadingThatTheFallOrTheRotorsBearOut)
+{
+	// one reading over the gap with the vehicle moving down 0.15 m/s: at once
+	DetachDetector moving;
+	EXPECT_FALSE(moving.update(0.f, true, false, NAN, 0.15f, false));
+	EXPECT_TRUE(moving.update(DT, true, true, 0.03f, 0.15f, false));
+	EXPECT_TRUE(moving.byGap());
+
+	// or with the rotors slower than a seal has them
+	DetachDetector slow;
+	EXPECT_FALSE(slow.update(0.f, true, false, NAN, 0.f, true));
+	EXPECT_TRUE(slow.update(DT, true, true, 0.03f, 0.f, true));
+
+	// neither says anything without a reading over the gap
+	DetachDetector sealed;
+
+	for (float t = 0.f; t < 1.f; t += DT) {
+		EXPECT_FALSE(sealed.update(t, true, true, 0.002f, 0.15f, true));
+	}
+}
+
+TEST(CeilingPerchLogic, DetachGapEvidenceStartsAgainOnAReadingUnderIt)
+{
+	// two readings over the gap, one under, two over: never three in a row
+	DetachDetector detector;
+	const float gaps[] = {0.03f, 0.03f, 0.002f, 0.03f, 0.03f, 0.002f, 0.03f, 0.03f, 0.002f};
+	float t = 0.f;
+
+	for (float gap : gaps) {
+		// each reading stands for 50 ms, until the next
+		for (int cycle = 0; cycle < 5; cycle++) {
+			EXPECT_FALSE(detector.update(t, cycle == 0, true, gap, 0.f, false)) << "at " << t;
+			t += DT;
+		}
+	}
 }
 
 TEST(CeilingPerchLogic, DetachWhenFallingLongEnough)
@@ -232,7 +315,7 @@ TEST(CeilingPerchLogic, DetachWhenFallingLongEnough)
 	float t_detach = NAN;
 
 	for (float t = 0.f; t < 1.f; t += DT) {
-		if (detector.update(t, false, 0.f, 0.4f)) {
+		if (detector.update(t, false, false, 0.f, 0.4f, false)) {
 			t_detach = t;
 			break;
 		}
@@ -249,7 +332,7 @@ TEST(CeilingPerchLogic, NoDetachOnABriefDownwardBlip)
 
 	for (float t = 0.f; t < 1.f; t += DT) {
 		const float speed = (t > 0.5f && t < 0.55f) ? 0.5f : 0.f;
-		EXPECT_FALSE(detector.update(t, false, 0.f, speed));
+		EXPECT_FALSE(detector.update(t, false, false, 0.f, speed, false));
 	}
 }
 
@@ -291,7 +374,7 @@ TEST(CeilingPerchLogic, NoDetachWhileAttachedAndReading)
 
 	for (float t = 0.f; t < 10.f; t += DT) {
 		const float noise = 0.002f * std::sin(37.f * t);
-		EXPECT_FALSE(detector.update(t, true, noise, 0.f));
+		EXPECT_FALSE(detector.update(t, true, true, noise, 0.f, false));
 	}
 }
 
@@ -300,10 +383,20 @@ TEST(CeilingPerchLogic, WiderDetachGapWhileRecovering)
 	// a 15 mm gap is a detachment normally, not while a top-up pulls the vehicle back (25 mm then)
 	DetachDetector detector;
 	detector.setDetachGap(0.025f);
-	EXPECT_FALSE(detector.update(0.f, true, 0.015f, -0.1f));
-	EXPECT_TRUE(detector.update(DT, true, 0.03f, 0.f));
+	float t = 0.f;
+
+	for (; t < 0.5f; t += DT) {
+		EXPECT_FALSE(detector.update(t, true, true, 0.015f, -0.1f, false));
+	}
+
 	detector.setDetachGap(0.01f);
-	EXPECT_TRUE(detector.update(2 * DT, true, 0.015f, 0.f));
+	bool detached = false;
+
+	for (; t < 1.f; t += DT) {
+		detached |= detector.update(t, true, true, 0.015f, 0.f, false);
+	}
+
+	EXPECT_TRUE(detached);
 }
 
 TEST(CeilingPerchLogic, SealHoldsAtTheTarget)
@@ -557,6 +650,7 @@ struct HoldRun {
 			in.time = t;
 			in.speed = telemetry ? plant.rotor_speed : NAN;
 			in.thrust = plant.thrust;
+			in.gap_new = true;
 			in.gap_valid = (blind_gap <= 0.f) || (plant.gap > blind_gap);
 			in.gap = in.gap_valid ? plant.gap + gap_offset : NAN;
 			in.down_speed_valid = true;
@@ -804,6 +898,7 @@ struct GapRun {
 			PerchHold::Input in{};
 			in.time = t;
 			in.thrust = 0.8f;
+			in.gap_new = true;
 			in.gap_valid = true;
 			in.gap = gap;
 			in.down_speed_valid = true;
@@ -844,8 +939,10 @@ TEST(CeilingPerchLogic, HoldJudgesTheGapOverTheSensorsOffset)
 	run.run(0.2f, 0.028f);
 	EXPECT_TRUE(run.hold.topupActive());
 	EXPECT_EQ(run.detached, 0);
-	// 26 mm: off the ceiling
-	run.run(0.1f, 0.006f + PerchHold::TOPUP_DETACH_GAP + 0.001f);
+	// 26 mm: off the ceiling, once it has read so for a tenth of a second
+	run.run(0.05f, 0.006f + PerchHold::TOPUP_DETACH_GAP + 0.001f);
+	EXPECT_EQ(run.detached, 0);
+	run.run(0.15f, 0.006f + PerchHold::TOPUP_DETACH_GAP + 0.001f);
 	EXPECT_GT(run.detached, 0);
 }
 
@@ -1188,18 +1285,38 @@ TEST(CeilingPerchLogic, HoldDetachesOnAGap)
 	PerchHold hold;
 	hold.start(speedHold(), 1.f, 1.2f);
 	PerchHold::Input in{};
+	in.gap_new = true;
 	in.gap_valid = true;
 	in.gap = 0.f;
 	in.speed = 0.85f;
 	bool detached = false;
 
+	// 15 mm that stays, the rotors not feeling it: a top-up when it has lasted, which may pull back up to 25 mm
 	for (in.time = 0.f; in.time < 5.f; in.time += DT) {
 		in.gap = (in.time > 4.f) ? 0.015f : 0.f;
 		hold.update(in);
 		detached |= (hold.events() & PerchHold::EVENT_DETACHED) != 0;
 	}
 
-	EXPECT_TRUE(detached);
+	EXPECT_FALSE(detached);
+	EXPECT_EQ(hold.topups(), 1);
+
+	// 30 mm is past that: off the ceiling, on the readings alone
+	float t_detach = NAN;
+
+	for (; in.time < 6.f; in.time += DT) {
+		in.gap = 0.03f;
+		hold.update(in);
+
+		if ((hold.events() & PerchHold::EVENT_DETACHED) && !std::isfinite(t_detach)) {
+			t_detach = in.time - 5.f;
+		}
+	}
+
+	ASSERT_TRUE(std::isfinite(t_detach));
+	EXPECT_GE(t_detach, 0.09f);
+	EXPECT_LT(t_detach, 0.15f);
+	EXPECT_TRUE(hold.detachedByGap());
 }
 
 TEST(CeilingPerchLogic, HoldDownSpeedNeedsValidity)
@@ -2503,4 +2620,338 @@ TEST(CeilingPerchLogic, HandBackOfferedAgainAfterAReset)
 	// a source already sending on the very call that offers does not take a vehicle not yet offered
 	EXPECT_EQ(hand_back.update(5.f, true), HandBack::State::Offered);
 	EXPECT_EQ(hand_back.update(5.01f, true), HandBack::State::Taken);
+}
+
+TEST(CeilingPerchLogic, HoldDoesNotDetachOnOneReading)
+{
+	// sealed on the default hold, the rotors at their target: one reading of 15 mm at 5 s, the sensor at 30 Hz.
+	// Before, that reading was a detachment.
+	PerchHold hold;
+	hold.start(speedHold(), 1.f, 1.2f);
+	PerchHold::Input in{};
+	in.gap_valid = true;
+	in.speed = 0.85f;
+	in.down_speed_valid = true;
+	bool detached = false;
+	float next_reading = 0.f;
+	bool wrong = false;
+
+	for (in.time = 0.f; in.time < 10.f; in.time += DT) {
+		in.gap_new = in.time >= next_reading;
+
+		if (in.gap_new) {
+			next_reading += 1.f / 30.f;
+			wrong = (in.time >= 5.f) && (in.time < 5.f + 1.f / 30.f);
+		}
+
+		in.gap = wrong ? 0.015f : 0.f;
+		hold.update(in);
+		detached |= (hold.events() & PerchHold::EVENT_DETACHED) != 0;
+	}
+
+	EXPECT_FALSE(detached);
+	EXPECT_EQ(hold.topups(), 0);
+}
+
+TEST(CeilingPerchLogic, HoldSaysWhyItToppedUp)
+{
+	// moving down, the gap closed: a top-up for the movement, not for the gap
+	PerchHold hold;
+	hold.start(speedHold(), 1.f, 1.2f);
+	PerchHold::Input in{};
+	in.gap_new = true;
+	in.gap_valid = true;
+	in.gap = 0.f;
+	in.speed = 0.85f;
+	in.down_speed_valid = true;
+	uint16_t events = 0;
+
+	for (in.time = 0.f; in.time < 3.f; in.time += DT) {
+		in.down_speed = (in.time > 2.f) ? 0.15f : 0.f;
+		hold.update(in);
+		events |= hold.events();
+	}
+
+	EXPECT_TRUE(events & PerchHold::EVENT_TOPUP_DOWN);
+	EXPECT_FALSE(events & PerchHold::EVENT_TOPUP_GAP);
+}
+
+TEST(CeilingPerchLogic, FallSpeedReadsAFallAsFastAsTheEstimate)
+{
+	// let go on 0.65 of hover: 3.4 m/s^2 down. The detachment (0.3 m/s for 0.1 s) is called within a quarter second.
+	FallSpeed fall;
+	DetachDetector detector;
+	fall.reset();
+	float t = 0.f;
+
+	for (; t < 5.f; t += DT) {
+		EXPECT_FALSE(detector.update(t, false, false, NAN, fall.update(t, true, 0.02f), false)); // 2 cm/s at rest
+	}
+
+	const float t_fall = t;
+	float t_detach = NAN;
+
+	for (; t < t_fall + 1.f; t += DT) {
+		if (detector.update(t, false, false, NAN, fall.update(t, true, 0.02f + 3.4f * (t - t_fall)), false)) {
+			t_detach = t - t_fall;
+			break;
+		}
+	}
+
+	ASSERT_TRUE(std::isfinite(t_detach));
+	EXPECT_LT(t_detach, 0.25f);
+	EXPECT_GT(t_detach, 0.1f);
+}
+
+TEST(CeilingPerchLogic, FallSpeedTakesOutWhatTheEstimateReadsAtRest)
+{
+	// an estimate reading 5 cm/s down on a vehicle that is still: gone from the fall's speed, and known
+	FallSpeed fall;
+	fall.reset();
+	float speed = NAN;
+
+	for (float t = 0.f; t < 3.f; t += DT) {
+		speed = fall.update(t, true, 0.05f);
+	}
+
+	EXPECT_NEAR(speed, 0.f, 0.002f);
+	EXPECT_NEAR(fall.atRest(), 0.05f, 0.002f);
+	EXPECT_TRUE(fall.settled(3.f));
+	EXPECT_FALSE(fall.settled(1.f));
+}
+
+TEST(CeilingPerchLogic, FallSpeedDoesNotFollowTheEstimatorFollowingTheFloor)
+{
+	// Flown: a 0.3 m box put under a sealed vehicle. The estimator took the range and its speed went to 0.095 m/s
+	// in 2 s, came back over 5 s, then the same the other way when the box left. The vehicle had not moved: no
+	// top-up (0.1 m/s).
+	FallSpeed fall;
+	fall.reset();
+	float worst = 0.f;
+
+	for (float t = 0.f; t < 30.f; t += DT) {
+		float estimate = 0.f;
+
+		if ((t > 5.f) && (t <= 7.f)) {
+			estimate = 0.095f * (t - 5.f) / 2.f;
+
+		} else if ((t > 7.f) && (t <= 12.f)) {
+			estimate = 0.095f * (12.f - t) / 5.f;
+
+		} else if ((t > 12.f) && (t <= 14.f)) {
+			estimate = -0.095f * (t - 12.f) / 2.f;
+
+		} else if ((t > 14.f) && (t <= 19.f)) {
+			estimate = -0.095f * (19.f - t) / 5.f;
+		}
+
+		const float speed = fall.update(t, true, estimate);
+		worst = (std::fabs(speed) > worst) ? std::fabs(speed) : worst;
+	}
+
+	EXPECT_LT(worst, 0.05f);
+}
+
+TEST(CeilingPerchLogic, FallSpeedStartsAtRestNotAtTheClimb)
+{
+	// Contact is called with the estimate still reading the last of the climb, 0.3 m/s up for 30 ms. Started on
+	// that reading, the vehicle stopping would read as a fall of 0.3 m/s.
+	FallSpeed fall;
+	fall.reset();
+	float worst_down = 0.f;
+
+	for (float t = 0.f; t < 3.f; t += DT) {
+		const float speed = fall.update(t, true, (t < 0.03f) ? -0.3f : 0.f);
+		worst_down = (speed > worst_down) ? speed : worst_down;
+	}
+
+	EXPECT_LT(worst_down, 0.03f);
+}
+
+TEST(CeilingPerchLogic, FallSpeedKeepsASinkFasterThanAnEstimateReadsAtRest)
+{
+	// a steady 0.4 m/s down is not what an estimate reads at rest: it stays a movement
+	FallSpeed fall;
+	fall.reset();
+	float speed = NAN;
+
+	for (float t = 0.f; t < 10.f; t += DT) {
+		speed = fall.update(t, true, 0.4f);
+	}
+
+	EXPECT_GT(speed, 0.2f);
+}
+
+TEST(CeilingPerchLogic, FallSpeedNoneWithoutAnEstimateAndThroughAReset)
+{
+	FallSpeed fall;
+	fall.reset();
+
+	for (float t = 0.f; t < 2.f; t += DT) {
+		EXPECT_FLOAT_EQ(fall.update(t, false, 1.f), 0.f);
+		EXPECT_FLOAT_EQ(fall.update(t, true, NAN), 0.f);
+	}
+
+	// the estimate's speed reset by 0.1 m/s: its reading at rest goes along, the vehicle has not moved
+	for (float t = 2.f; t < 5.f; t += DT) {
+		fall.update(t, true, 0.02f);
+	}
+
+	fall.speedReset(0.1f);
+	EXPECT_NEAR(fall.update(5.f, true, 0.12f), 0.f, 0.005f);
+	fall.speedReset(NAN);
+	EXPECT_NEAR(fall.update(5.01f, true, 0.12f), 0.f, 0.005f);
+}
+
+TEST(CeilingPerchLogic, FallSpeedQuietOnANoisyEstimate)
+{
+	// ten minutes of an estimate with 3 cm/s of noise and a slow wander: never a top-up's 0.1 m/s
+	FallSpeed fall;
+	fall.reset();
+	unsigned seed = 7;
+	float worst = 0.f;
+
+	for (float t = 0.f; t < 600.f; t += DT) {
+		const float speed = fall.update(t, true, 0.03f * noise(seed) + 0.04f * std::sin(0.2f * t));
+		worst = (std::fabs(speed) > worst) ? std::fabs(speed) : worst;
+	}
+
+	EXPECT_LT(worst, 0.1f);
+}
+
+namespace
+{
+/// The estimate's bias against a floor that steps: the worst the bias reads, the estimate being right.
+float worstBiasOverSteps(float step, float rate, unsigned seed, int *steps = nullptr)
+{
+	SpeedBias bias;
+	float t = 0.f;
+	float next_reading = 0.f;
+	float worst = 0.f;
+
+	while (t < 60.f) {
+		bias.integrate(DT, 0.f, true); // hovering, the estimate right
+
+		if (t >= next_reading) {
+			// a floor 2.9 m under the vehicle; from 20 s to 40 s something `step` high stands on it
+			const float floor = ((t > 20.f) && (t < 40.f)) ? step : 0.f;
+			bias.reading(2.9f - floor + 0.02f * noise(seed));
+			next_reading += 1.f / rate;
+		}
+
+		if (bias.valid()) {
+			worst = (std::fabs(bias.bias()) > worst) ? std::fabs(bias.bias()) : worst;
+		}
+
+		t += DT;
+	}
+
+	if (steps != nullptr) {
+		*steps = bias.steps();
+	}
+
+	return worst;
+}
+} // namespace
+
+TEST(CeilingPerchLogic, SpeedBiasTakesOutTheFloorStepping)
+{
+	// somebody walks under the vehicle and out again. Filtered as drift, 1.7 m read as 0.44 m/s.
+	int steps = 0;
+	EXPECT_LT(worstBiasOverSteps(0.3f, 15.f, 1, &steps), 0.03f);
+	EXPECT_EQ(steps, 2);
+	EXPECT_LT(worstBiasOverSteps(1.2f, 15.f, 2), 0.03f);
+	EXPECT_LT(worstBiasOverSteps(1.7f, 15.f, 3), 0.03f);
+	EXPECT_LT(worstBiasOverSteps(1.7f, 30.f, 4), 0.03f);
+	// no step, only the sensor's noise: nothing taken out
+	EXPECT_LT(worstBiasOverSteps(0.f, 15.f, 5, &steps), 0.03f);
+	EXPECT_EQ(steps, 0);
+}
+
+TEST(CeilingPerchLogic, SpeedBiasStillFindsTheBiasOverSteps)
+{
+	// the estimate 0.3 m/s off over the same floor: found, steps or not (between two readings it comes to 2 cm)
+	SpeedBias bias;
+	float height = 0.f;
+	float t = 0.f;
+	float next_reading = 0.f;
+	unsigned seed = 3;
+
+	while (t < 30.f) {
+		const float climb = 0.2f;
+		height += climb * DT;
+		bias.integrate(DT, climb + 0.3f, true);
+
+		if (t >= next_reading) {
+			const float floor = (t > 15.f) ? 0.8f : 0.f;
+			bias.reading(height - floor + 0.02f * noise(seed));
+			next_reading += 1.f / 15.f;
+		}
+
+		t += DT;
+	}
+
+	ASSERT_TRUE(bias.valid());
+	EXPECT_NEAR(bias.bias(), 0.3f, 0.05f);
+	EXPECT_EQ(bias.steps(), 1);
+}
+
+TEST(CeilingPerchLogic, CeilingHeightOnlyOfThisPerchAndNotOld)
+{
+	CeilingHeight ceiling;
+	EXPECT_FALSE(std::isfinite(ceiling.z(0.f)));
+
+	// 0.3 m over a vehicle on the ground
+	ceiling.reading(10.f, 0.f, 0.3f);
+	EXPECT_FLOAT_EQ(ceiling.z(10.f), -0.3f);
+	EXPECT_FLOAT_EQ(ceiling.z(13.f), -0.3f);
+	// read too long ago
+	EXPECT_FALSE(std::isfinite(ceiling.z(13.1f)));
+	// a time before the reading is no age
+	EXPECT_FALSE(std::isfinite(ceiling.z(9.f)));
+
+	// the estimator's height reset goes along
+	ceiling.reading(20.f, -1.f, 1.9f);
+	ceiling.heightReset(0.5f);
+	EXPECT_FLOAT_EQ(ceiling.z(20.5f), -2.4f);
+	ceiling.heightReset(NAN);
+	EXPECT_FLOAT_EQ(ceiling.z(20.5f), -2.4f);
+
+	// a reading that is not a number is none
+	ceiling.reading(21.f, NAN, 1.f);
+	ceiling.reading(21.f, -1.f, NAN);
+	EXPECT_FLOAT_EQ(ceiling.z(21.f), -2.4f);
+
+	// a new perch
+	ceiling.reset();
+	EXPECT_FALSE(std::isfinite(ceiling.z(21.f)));
+}
+
+TEST(CeilingPerchLogic, ApproachCaughtUnderTheCeilingAndNeverUnderTheFloor)
+{
+	const float catch_gap = 0.45f;
+
+	// far under the ceiling: where it is
+	EXPECT_FLOAT_EQ(approachCatchHeight(-1.f, -2.9f, catch_gap, false, 1.f, 0.f, true), -1.f);
+	// 0.1 m under it: the catch gap under the ceiling
+	EXPECT_FLOAT_EQ(approachCatchHeight(-2.8f, -2.9f, catch_gap, false, 2.8f, 0.f, true), -2.45f);
+	// the ceiling not known: where it is; pressing on something: the catch gap down
+	EXPECT_FLOAT_EQ(approachCatchHeight(-2.f, NAN, catch_gap, false, 2.f, 0.f, true), -2.f);
+	EXPECT_FLOAT_EQ(approachCatchHeight(-2.f, NAN, catch_gap, true, 2.f, 0.f, true), -1.55f);
+
+	// Flown: a ceiling "known" 0.27 m over the ground, the vehicle 1.05 m up. The catch went 0.16 m under the floor.
+	// By the downward sensor it stays 0.3 m over the floor.
+	EXPECT_FLOAT_EQ(approachCatchHeight(-1.05f, -0.27f, catch_gap, false, 1.05f, 0.f, true), -0.3f);
+	// without the downward sensor: 0.3 m over where it took off
+	EXPECT_FLOAT_EQ(approachCatchHeight(-1.05f, -0.27f, catch_gap, false, NAN, 0.f, true), -0.3f);
+	// started in the air, no downward sensor: no lower than where it started
+	EXPECT_FLOAT_EQ(approachCatchHeight(-1.5f, -0.27f, catch_gap, false, NAN, -1.f, false), -1.f);
+
+	// pressing on something 0.5 m over the floor: 0.2 m down, not 0.45
+	EXPECT_FLOAT_EQ(approachCatchHeight(-2.f, NAN, catch_gap, true, 0.5f, 0.f, true), -1.8f);
+	// already nearer the floor than the margin: where it is, never up
+	EXPECT_FLOAT_EQ(approachCatchHeight(-0.1f, NAN, catch_gap, true, 0.1f, 0.f, true), -0.1f);
+	EXPECT_FLOAT_EQ(approachCatchHeight(-0.1f, -0.27f, catch_gap, false, NAN, 0.f, true), -0.1f);
+	// a start height that is not a number changes nothing
+	EXPECT_FLOAT_EQ(approachCatchHeight(-2.f, NAN, catch_gap, false, NAN, NAN, false), -2.f);
 }

@@ -108,7 +108,16 @@ public:
 		Perch,
 		Release,
 		Abort,
+		Stop,
 	};
+
+	/**
+	 * 'ceiling_perch stop' with a perch flying: asks the module to let go, fly the catch, hand the vehicle over
+	 * and then stop by itself.
+	 *
+	 * @return 1 when no perch is flying (PX4's own stop is to run), else PX4_OK or PX4_ERROR
+	 */
+	static int stopWhenClear();
 
 	/** @return false while an earlier request has not been taken yet */
 	bool request(Request request)
@@ -127,7 +136,7 @@ private:
 	void handleRequest(const hrt_abstime now);
 	bool startChecks(const hrt_abstime now, bool hand_back);
 	bool otherOffboardSource(const hrt_abstime now);
-	void handleStop(const hrt_abstime now);
+	void handleStop(const hrt_abstime now, bool forced);
 	void step(const hrt_abstime now);
 	bool approachChecks(float time, float commanded_climb, const hrt_abstime now);
 	bool speedMismatch(float time);
@@ -243,7 +252,7 @@ private:
 	float _sensor_max_distance{NAN};  ///< [m] and its maximum, which some report for no target
 	hrt_abstime _sensor_timestamp{0}; ///< time of the latest fresh upward message, valid or not
 	bool _sensor_new{false};          ///< a new upward message this cycle
-	float _z_ceiling{NAN};            ///< local z (NED) of the ceiling from the latest valid gap
+	ceiling_perch::CeilingHeight _ceiling_height{}; ///< the ceiling's height, as this perch has read it
 
 	// downward distance sensor, to check the vertical speed estimate over the floor
 	float _floor_height{NAN};         ///< [m] height above the floor from the latest valid reading
@@ -272,6 +281,7 @@ private:
 	bool _handover_requested{false};
 	float _handover_time{NAN};        ///< [s] phase time of the Position mode request
 	bool _exit_pending{false};        ///< stopped: off the ceiling and handed over first
+	bool _stop_requested{false};      ///< by 'ceiling_perch stop', which waits for the vehicle however long the release takes
 	hrt_abstime _exit_deadline{0};
 	hrt_abstime _offboard_mode_published{0}; ///< the last offboard_control_mode of this module
 	hrt_abstime _handover_next{0};    ///< stopped: when to ask for the next mode
@@ -292,6 +302,7 @@ private:
 	float _z_start{0.f};              ///< local z where the perch started
 	float _yaw_hold{0.f};
 	float _takeoff_height{NAN};       ///< [m] take-off height, PERCH_HOVER_ALT lowered under a low ceiling
+	float _takeoff_limit{NAN};        ///< [m] and the most the take-off rises, by the ceiling as it is read on the way
 	float _creep_timeout{NAN};        ///< [s]
 	float _z_contact{NAN};
 	float _z_release{NAN};
@@ -306,6 +317,7 @@ private:
 	bool _catch_on_velocity{false};   ///< holding zero horizontal velocity and the height (from the catch on), not a position
 	bool _sealed{false};              ///< on the ceiling with evidence of the seal: EKF2 holds the horizontal velocity at zero on it
 	ceiling_perch::Persistence _held_up{};
+	ceiling_perch::FallSpeed _fall_speed{}; ///< how fast the vehicle comes off the ceiling, by its own estimate alone
 	ceiling_perch::ResetCounter _xy_resets{};
 	ceiling_perch::ResetCounter _z_resets{};
 	ceiling_perch::ResetCounter _vz_resets{};

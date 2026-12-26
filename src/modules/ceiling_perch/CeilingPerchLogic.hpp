@@ -311,6 +311,12 @@ private:
  * drift by those times, so their difference over (slow - fast) is the bias; the
  * sensor's noise averages out over the slow time constant. An invalid estimate,
  * or no reading for timeout, starts it again.
+ *
+ * The surface is taken as flat. Where it is not (a table's edge, somebody
+ * walking under the vehicle) the sensor's height steps, by more between two
+ * readings than any error of the estimate can come to: such a step is the
+ * surface's, and is taken out and not filtered as drift. Filtered, a step of
+ * a metre reads as a bias of a quarter of a metre a second for seconds.
  */
 class SpeedBias
 {
@@ -320,6 +326,8 @@ public:
 		float slow{2.5f};     ///< [s] time constant of the slow filter, above fast
 		float settle{5.f};    ///< [s] of readings before the bias is known
 		float timeout{0.5f};  ///< [s] without a reading: start again
+		float step{0.05f};    ///< [m] change between two readings that is the surface's
+		float step_speed{2.f}; ///< [m/s] and this for each second between them: no estimate is that far off
 	};
 
 	SpeedBias() = default;
@@ -333,6 +341,8 @@ public:
 		_fast = NAN;
 		_slow = NAN;
 		_started = false;
+		_last_difference = NAN;
+		_steps = 0;
 	}
 
 	/**
@@ -372,7 +382,7 @@ public:
 			return;
 		}
 
-		const float difference = _height - height;
+		float difference = _height - height;
 		const float dt = _since_reading;
 		_since_reading = 0.f;
 
@@ -381,8 +391,20 @@ public:
 			_slow = difference;
 			_age = 0.f;
 			_started = true;
+			_last_difference = difference;
 			return;
 		}
+
+		// the surface stepping: the integrated height goes along, so that the difference does not
+		const float change = difference - _last_difference;
+
+		if (std::fabs(change) > _config.step + _config.step_speed * dt) {
+			_height -= change;
+			difference = _last_difference;
+			_steps++;
+		}
+
+		_last_difference = difference;
 
 		if (dt > 0.f) {
 			_fast += dt / (_config.fast + dt) * (difference - _fast);
@@ -396,6 +418,9 @@ public:
 	/** [m/s] the estimate's climb speed less the sensor's (positive: the estimate climbs faster); NaN until valid */
 	float bias() const { return valid() ? (_fast - _slow) / (_config.slow - _config.fast) : NAN; }
 
+	/** Steps of the surface taken out since it started. */
+	int steps() const { return _steps; }
+
 private:
 	Config _config{};
 	float _height{0.f};
@@ -404,7 +429,193 @@ private:
 	float _fast{NAN};
 	float _slow{NAN};
 	bool _started{false};
+	float _last_difference{NAN};
+	int _steps{0};
 };
+
+/**
+ * How fast a vehicle held on a ceiling is coming off it.
+ *
+ * Held, the vehicle is still: what its vertical speed estimate reads then is
+ * the estimate's reading at rest, a few centimetres a second and slowly
+ * changing. The speed of a fall is the estimate less its own average over
+ * average_time. No distance sensor is in it: the floor's distance steps when
+ * somebody walks under the vehicle, and the vehicle has not moved.
+ *
+ * The average starts at zero and not at the first reading, which is the last
+ * of the climb. It follows a steady speed, so a slow steady sink fades from
+ * the fall's speed; it is limited to what an estimate reads at rest, so one
+ * faster than that stays in it.
+ */
+class FallSpeed
+{
+public:
+	struct Config {
+		float average_time{0.5f}; ///< [s]
+		float average_max{0.15f}; ///< [m/s] the most an estimate reads at rest
+	};
+
+	FallSpeed() = default;
+	explicit FallSpeed(const Config &config) : _config(config) {}
+
+	/** On the ceiling, still: at contact, and when the vehicle is found sealed on again. */
+	void reset()
+	{
+		_average = 0.f;
+		_speed = 0.f;
+		_last_time = NAN;
+		_since = NAN;
+	}
+
+	/**
+	 * Every cycle on the ceiling.
+	 *
+	 * @param time [s] monotonic time
+	 * @param valid whether the vertical speed estimate is valid
+	 * @param down_speed [m/s] the estimate's downward speed
+	 * @return [m/s] downward speed of the vehicle; zero without a valid estimate
+	 */
+	float update(float time, bool valid, float down_speed)
+	{
+		const float dt = std::isfinite(_last_time) ? clamp(time - _last_time, 0.f, 0.1f) : 0.f;
+		_last_time = time;
+
+		if (!std::isfinite(_since)) {
+			_since = time;
+		}
+
+		if (!valid || !std::isfinite(down_speed)) {
+			_speed = 0.f;
+			return _speed;
+		}
+
+		_average = clamp(_average + dt / (_config.average_time + dt) * (down_speed - _average), -_config.average_max,
+				 _config.average_max);
+		_speed = down_speed - _average;
+		return _speed;
+	}
+
+	/** The estimate's speed was reset by delta: its reading at rest goes along. */
+	void speedReset(float delta)
+	{
+		if (std::isfinite(delta)) {
+			_average = clamp(_average + delta, -_config.average_max, _config.average_max);
+		}
+	}
+
+	/** [m/s] downward speed of the vehicle at the last update. */
+	float speed() const { return _speed; }
+
+	/** [m/s] what the estimate reads at rest, downward. */
+	float atRest() const { return _average; }
+
+	/** Whether it has run for a few of its time constants at this time: what it reads at rest is known. */
+	bool settled(float time) const { return std::isfinite(_since) && (time - _since >= 3.f * _config.average_time); }
+
+private:
+	Config _config{};
+	float _average{0.f};
+	float _speed{0.f};
+	float _last_time{NAN};
+	float _since{NAN};
+};
+
+/**
+ * The ceiling's height, from the upward sensor, to place the catch under when
+ * a climb is stopped.
+ *
+ * Only what this perch has read, and not long ago: a reading from before (a
+ * hand over the vehicle, a doorway, another room's ceiling) under a ceiling
+ * the sensor does not reach placed the catch under the floor.
+ */
+class CeilingHeight
+{
+public:
+	static constexpr float MAX_AGE = 3.f; ///< [s]
+
+	/** A perch starts: what was read before says nothing about this ceiling. */
+	void reset()
+	{
+		_z = NAN;
+		_time = NAN;
+	}
+
+	/**
+	 * A valid upward reading.
+	 *
+	 * @param time [s] monotonic time
+	 * @param z local z (down positive) of the vehicle
+	 * @param gap [m] gap to the ceiling
+	 */
+	void reading(float time, float z, float gap)
+	{
+		if (std::isfinite(z) && std::isfinite(gap)) {
+			_z = z - gap;
+			_time = time;
+		}
+	}
+
+	/** The height estimate was reset by delta_z. */
+	void heightReset(float delta_z)
+	{
+		if (std::isfinite(delta_z)) {
+			_z += delta_z;
+		}
+	}
+
+	/** @return local z of the ceiling at this time; NaN when not read in this perch, or too long ago */
+	float z(float time) const
+	{
+		return (std::isfinite(_z) && (time >= _time) && (time - _time <= MAX_AGE)) ? _z : NAN;
+	}
+
+private:
+	float _z{NAN};
+	float _time{NAN};
+};
+
+static constexpr float CATCH_FLOOR_MARGIN = 0.3f; ///< [m] the catch is never placed nearer the floor
+
+/**
+ * Where a climb that is stopped is caught.
+ *
+ * At the vehicle's height, or lower: the catch gap under the ceiling where
+ * that is known, and the catch gap under the vehicle where it pressed on
+ * something. Never under the floor: no lower than floor_margin over it, by
+ * the downward sensor, else by where the perch started.
+ *
+ * @param z local z (down positive) of the vehicle
+ * @param z_ceiling local z of the ceiling; NaN when not known
+ * @param catch_gap [m] gap under the ceiling to hold
+ * @param away whether to come the catch gap down from here whatever the ceiling's height
+ * @param floor_height [m] height over the floor from the downward sensor; NaN without a reading
+ * @param z_start local z where the perch started
+ * @param from_ground whether it started on the ground
+ * @return local z to hold
+ */
+inline float approachCatchHeight(float z, float z_ceiling, float catch_gap, bool away, float floor_height, float z_start,
+				 bool from_ground)
+{
+	float z_catch = z;
+
+	if (std::isfinite(z_ceiling) && (z_ceiling + catch_gap > z_catch)) {
+		z_catch = z_ceiling + catch_gap;
+	}
+
+	if (away && (z + catch_gap > z_catch)) {
+		z_catch = z + catch_gap;
+	}
+
+	// the lowest it may be placed, and never above the vehicle for that
+	float z_lowest = std::isfinite(floor_height) ? z + floor_height - CATCH_FLOOR_MARGIN
+			 : (from_ground ? z_start - CATCH_FLOOR_MARGIN : z_start);
+
+	if (!std::isfinite(z_lowest) || (z_lowest < z)) {
+		z_lowest = z;
+	}
+
+	return (z_catch > z_lowest) ? z_lowest : z_catch;
+}
 
 /**
  * One ESC's speed telemetry.
@@ -949,10 +1160,13 @@ private:
 /**
  * Coming off the ceiling unexpectedly while perched.
  *
- * Detachment is called when the upward sensor reads a gap above detach_gap
+ * Detachment is called when the vehicle moves down faster than detach_speed
+ * for detach_time, or when the upward sensor reads a gap above detach_gap
  * (attached it reads about zero, or nothing if its minimum range is above
- * its height under the top), or when the vehicle moves down faster than
- * detach_speed for detach_time; either is enough.
+ * its height under the top). One reading can be wrong, and a sensor that is
+ * blind when sealed can only ever read "open": the gap alone takes
+ * gap_readings new readings in a row over gap_time. One is enough where the
+ * vehicle moving down or the rotors slowing bear it out.
  */
 class DetachDetector
 {
@@ -961,24 +1175,35 @@ public:
 		float detach_gap{0.01f};   ///< [m] valid gap that means the top has left the ceiling
 		float detach_speed{0.3f};  ///< [m/s] downward speed that means the vehicle is falling
 		float detach_time{0.1f};   ///< [s] time the downward speed must last
+		int gap_readings{3};       ///< new readings over detach_gap, in a row, that mean it by themselves
+		float gap_time{0.1f};      ///< [s] they must span
+		float agree_speed{0.1f};   ///< [m/s] downward speed that bears out one reading
 	};
 
 	DetachDetector() = default;
 	explicit DetachDetector(const Config &config) : _config(config) {}
 
-	void reset() { _falling_since = NAN; }
+	void reset()
+	{
+		_falling_since = NAN;
+		_gap_readings = 0;
+		_gap_since = NAN;
+		_by_gap = false;
+	}
 
 	/** Change the gap that means the top has left the ceiling (e.g. wider while a top-up pulls it back). */
 	void setDetachGap(float detach_gap) { _config.detach_gap = detach_gap; }
 
 	/**
 	 * @param time [s] monotonic time
-	 * @param gap_valid whether the upward sensor reading is valid
+	 * @param gap_new whether an upward reading arrived since the last call
+	 * @param gap_valid whether the latest upward reading is valid
 	 * @param gap [m] vertical gap (ignored when not valid)
-	 * @param down_speed [m/s] downward speed estimate
+	 * @param down_speed [m/s] downward speed
+	 * @param rotors_slow whether the rotors turn slower than a seal has them turn
 	 * @return true once detachment is detected
 	 */
-	bool update(float time, bool gap_valid, float gap, float down_speed)
+	bool update(float time, bool gap_new, bool gap_valid, float gap, float down_speed, bool rotors_slow)
 	{
 		if (down_speed > _config.detach_speed) {
 			if (!std::isfinite(_falling_since)) {
@@ -990,12 +1215,37 @@ public:
 		}
 
 		const bool falling = std::isfinite(_falling_since) && (time - _falling_since >= _config.detach_time);
-		return (gap_valid && (gap > _config.detach_gap)) || falling;
+		const bool gap_open = gap_valid && (gap > _config.detach_gap);
+
+		if (!gap_open) {
+			// a reading under the gap, or none: the evidence starts again
+			_gap_readings = 0;
+			_gap_since = NAN;
+
+		} else if (gap_new) {
+			if (_gap_readings == 0) {
+				_gap_since = time;
+			}
+
+			_gap_readings++;
+		}
+
+		const bool gap_lasted = (_gap_readings >= _config.gap_readings) && (time - _gap_since >= _config.gap_time);
+		const bool gap_borne_out = (_gap_readings > 0) && ((down_speed > _config.agree_speed) || rotors_slow);
+		const bool open = gap_open && (gap_lasted || gap_borne_out);
+		_by_gap = open && !falling;
+		return open || falling;
 	}
+
+	/** Whether the detachment at the last update was called on the gap, not on the fall. */
+	bool byGap() const { return _by_gap; }
 
 private:
 	Config _config{};
 	float _falling_since{NAN};
+	int _gap_readings{0};
+	float _gap_since{NAN};
+	bool _by_gap{false};
 };
 
 /**
@@ -1247,14 +1497,15 @@ public:
 		float time{0.f};              ///< [s] since contact
 		float speed{NAN};             ///< mean rotor speed [fraction of the climb's]; NaN without ESC telemetry
 		float thrust{NAN};            ///< collective thrust applied [hover fractions]
+		bool gap_new{false};          ///< whether an upward reading arrived since the last update, valid or not
 		bool gap_valid{false};        ///< whether the upward sensor reads a valid gap
 		float gap{NAN};               ///< [m] vertical gap between the top and the ceiling
 		bool down_speed_valid{false}; ///< whether the vertical speed estimate is valid
-		float down_speed{0.f};        ///< [m/s] downward speed estimate, less its bias where known
+		float down_speed{0.f};        ///< [m/s] downward speed of the vehicle: the estimate's less its reading at rest
 	};
 
 	enum Event : uint16_t {
-		EVENT_TOPUP_GAP = 1 << 0,   ///< a top-up began: the gap opening or the vehicle moving down
+		EVENT_TOPUP_GAP = 1 << 0,   ///< a top-up began: the gap opening
 		EVENT_TOPUP_LEAK = 1 << 1,  ///< a top-up began: the rotors slowing
 		EVENT_RESEALED = 1 << 2,    ///< the top-up ended, sealed again
 		EVENT_PROBE_START = 1 << 3, ///< the probe began lowering the held speed
@@ -1267,6 +1518,7 @@ public:
 		EVENT_TOPUP_TIMEOUT = 1 << 10, ///< the top-up ended by time, not seen sealed
 		EVENT_THRUST_INVALID = 1 << 11, ///< the hold came out not a number: the last thrust that held is kept
 		EVENT_SPEED_BACK = 1 << 12, ///< ESC telemetry back: the loop takes over from the thrust held
+		EVENT_TOPUP_DOWN = 1 << 13, ///< a top-up began: the vehicle moving down
 	};
 
 	// Speed loop. Thrust goes with the square of rotor speed, so in hover fractions it rises twice as fast as the
@@ -1282,7 +1534,7 @@ public:
 	static constexpr float TOPUP_STEP_THRUST = 0.03f; ///< hold raised per top-up open-loop [hover fractions]
 	static constexpr float TOPUP_DOWN_SPEED = 0.1f;   ///< [m/s] downward speed that also tops up
 	// A late top-up loses the seal (the pull is gone a few millimetres out) and a needless one only raises the hold a
-	// step: one sample is enough. The caller removes the estimate's bias.
+	// step: one sample is enough. The caller gives the vehicle's speed, not the estimate's with its reading at rest.
 	static constexpr float TOPUP_DOWN_TIME = 0.f;     ///< [s] it must last
 	static constexpr float RESEAL_GAP = 0.002f;       ///< [m] gap read as sealed again
 	static constexpr float RESEAL_TIME = 0.3f;        ///< [s] sealed before the top-up ends
@@ -1562,7 +1814,7 @@ public:
 				_open_loop_topups++;
 			}
 
-			_events |= gap_opening ? EVENT_TOPUP_GAP : EVENT_TOPUP_LEAK;
+			_events |= gap_opening ? (gap_confirmed ? EVENT_TOPUP_GAP : EVENT_TOPUP_DOWN) : EVENT_TOPUP_LEAK;
 
 		} else if (closed_loop && !_topup_active && speed_valid) {
 			const bool was_probing = _speed_probe.probing();
@@ -1688,8 +1940,8 @@ public:
 		// came off the ceiling (a bump, too little thrust)
 		_detach_detector.setDetachGap(_topup_active ? TOPUP_DETACH_GAP : DETACH_GAP);
 
-		if ((t > START_DELAY) && _detach_detector.update(t, gap_read, in.gap - _gap_baseline,
-				(in.down_speed_valid && std::isfinite(in.down_speed)) ? in.down_speed : 0.f)) {
+		if ((t > START_DELAY) && _detach_detector.update(t, in.gap_new, gap_read, in.gap - _gap_baseline,
+				(in.down_speed_valid && std::isfinite(in.down_speed)) ? in.down_speed : 0.f, rotors_slow)) {
 			_events |= EVENT_DETACHED;
 		}
 
@@ -1698,6 +1950,9 @@ public:
 
 	/** Events of the last update (Event bits). */
 	uint16_t events() const { return _events; }
+
+	/** Whether the detachment of the last update was called on the gap, not on the fall. */
+	bool detachedByGap() const { return _detach_detector.byGap(); }
 
 	bool topupActive() const { return _topup_active; }
 	uint16_t topups() const { return _topups; }

@@ -56,7 +56,14 @@ constexpr float SEALED_GAP = 0.003f;            // [m] gap read as closed
 constexpr float SEALED_THRUST = 0.9f;           // [hover fractions] staying up on less than this, something holds the vehicle
 constexpr float SEALED_SPEED = 0.05f;           // [m/s]
 constexpr float SEALED_TIME = 0.5f;             // [s]
-constexpr hrt_abstime EXIT_TIMEOUT = 3_s;       // stopped: for the release, the brake and the hand-over
+// PX4 forces a module out 5 s after its stop: one it asks for has this for the release, the brake and the
+// hand-over. 'ceiling_perch stop' with a perch flying does not go that way (stopWhenClear): it has this from the
+// vehicle being off the ceiling.
+constexpr hrt_abstime EXIT_TIMEOUT = 3_s;
+constexpr float TAKEOFF_LIMIT_STEP = 0.05f;     // [m] a ceiling read on the way up lowers the take-off by this or more
+constexpr float STOP_CATCH_TIME = 2.f;          // [s] of the catch at the most before 'stop' hands the vehicle over
+constexpr float STOP_CATCH_HEIGHT = 0.1f;       // [m] or the catch reached to within this,
+constexpr float STOP_CATCH_SPEED = 0.2f;        // [m/s] slower than this
 constexpr hrt_abstime HANDOVER_RETRY = 500_ms;  // stopped: before asking for the next mode while one is refused
 
 constexpr float ENGAGE_STREAM_TIME = 0.5f;      // [s] offboard heartbeat before asking for offboard
@@ -226,7 +233,7 @@ bool CeilingPerch::speedAgreed(const hrt_abstime now) const
 void CeilingPerch::Run()
 {
 	if (should_exit() && !_exit_pending) {
-		handleStop(hrt_absolute_time());
+		handleStop(hrt_absolute_time(), true);
 
 		if (!_exit_pending) {
 			ScheduleClear();
@@ -259,10 +266,25 @@ void CeilingPerch::Run()
 	// stopped: once off the ceiling, hand the vehicle over while still flying the catch, trying the next mode while
 	// one is refused, and leave when one has taken (or at the deadline)
 	if (_exit_pending) {
-		const bool off_the_ceiling = ((_phase == ceiling_perch_status_s::PHASE_CATCH) && !_attachment.attached())
-					     || (_phase == ceiling_perch_status_s::PHASE_LAND);
+		bool off_the_ceiling = ((_phase == ceiling_perch_status_s::PHASE_CATCH) && !_attachment.attached())
+				       || (_phase == ceiling_perch_status_s::PHASE_LAND);
 
-		if (!active() || (now > _exit_deadline)) {
+		if (_stop_requested) {
+			// With no forced stop to beat, the catch first: it stops the fall, or brings a climb that was stopped
+			// the catch gap down. Then the time for the hand-over.
+			if (_phase == ceiling_perch_status_s::PHASE_CATCH) {
+				const bool caught = _vehicle_local_position.z_valid && _vehicle_local_position.v_z_valid
+						    && (fabsf(_vehicle_local_position.z - _z_catch) < STOP_CATCH_HEIGHT)
+						    && (fabsf(_vehicle_local_position.vz) < STOP_CATCH_SPEED);
+				off_the_ceiling = off_the_ceiling && (caught || (phaseTime(now) > STOP_CATCH_TIME));
+			}
+
+			if (off_the_ceiling && (_exit_deadline == 0)) {
+				_exit_deadline = now + EXIT_TIMEOUT;
+			}
+		}
+
+		if (!active() || ((_exit_deadline != 0) && (now > _exit_deadline))) {
 			if (active()) {
 				stop(off_the_ceiling ? "module stopped" : "module stopped before the vehicle was clear of the ceiling", now);
 			}
@@ -288,11 +310,15 @@ void CeilingPerch::Run()
 	}
 }
 
-void CeilingPerch::handleStop(const hrt_abstime now)
+void CeilingPerch::handleStop(const hrt_abstime now, bool forced)
 {
 	// stopped: the vehicle goes to a mode of the commander's, not back to an offboard source
 	_hand_back = false;
 	_hand_back_offer.reset();
+	// asked for on the shell with a perch flying, the stop waits for the vehicle to be off the ceiling: its time
+	// runs from there
+	_stop_requested = !forced;
+	const hrt_abstime deadline = forced ? now + EXIT_TIMEOUT : 0;
 
 	switch (_phase) {
 	case ceiling_perch_status_s::PHASE_PERCHED:
@@ -301,7 +327,7 @@ void CeilingPerch::handleStop(const hrt_abstime now)
 		// on the ceiling no other mode can let go: release and brake first (the perched step starts the release)
 		say(Notice::Warning, "stopping: letting go of the ceiling first");
 		_exit_pending = true;
-		_exit_deadline = now + EXIT_TIMEOUT;
+		_exit_deadline = deadline;
 		break;
 
 	case ceiling_perch_status_s::PHASE_TAKEOFF:
@@ -315,7 +341,7 @@ void CeilingPerch::handleStop(const hrt_abstime now)
 		}
 
 		_exit_pending = true;
-		_exit_deadline = now + EXIT_TIMEOUT;
+		_exit_deadline = deadline;
 		break;
 
 	default:
@@ -347,13 +373,14 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 			_z_contact += lp.delta_z;
 			_z_release += lp.delta_z;
 			_z_catch += lp.delta_z;
-			_z_ceiling += lp.delta_z;
+			_ceiling_height.heightReset(lp.delta_z);
 			_catch_height.heightReset(lp.delta_z);
 		}
 
 		if (_vz_resets.changed(lp.vz_reset_counter)) {
 			// also where a release or a brake under way keeps it: they judge the fall from the speed they began on
 			_down_speed_release += lp.delta_vz;
+			_fall_speed.speedReset(lp.delta_vz);
 			_release.speedReset(lp.delta_vz);
 			_brake.speedReset(lp.delta_vz);
 		}
@@ -471,8 +498,9 @@ void CeilingPerch::updateSubscriptions(const hrt_abstime now)
 				_gap = verticalGap(distance, euler.phi(), euler.theta(), _param_perch_top_off.get());
 				_sensor_quality = (distance_sensor.signal_quality < 0) ? 100 : distance_sensor.signal_quality;
 
-				if (_vehicle_local_position.z_valid) {
-					_z_ceiling = _vehicle_local_position.z - _gap;
+				// the ceiling's height, for a climb that is stopped: only what a perch reads on its own way up
+				if (_vehicle_local_position.z_valid && active()) {
+					_ceiling_height.reading(perchTime(now), _vehicle_local_position.z, _gap);
 				}
 			}
 
@@ -540,6 +568,21 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 	case Request::None:
 		break;
 
+	case Request::Stop:
+		if (_exit_pending) {
+			say(Notice::Info, "stopping already");
+			break;
+		}
+
+		handleStop(now, false);
+
+		// nothing to bring down first: stop as PX4 would have
+		if (!_exit_pending) {
+			request_stop();
+		}
+
+		break;
+
 	case Request::Perch:
 		if (active()) {
 			say(Notice::Warning, "already perching (%s)", phaseName(_phase));
@@ -564,6 +607,8 @@ void CeilingPerch::handleRequest(const hrt_abstime now)
 		_z_catch = NAN;
 		_catch_from_sensor = false;
 		_catch_height.reset();
+		_ceiling_height.reset();
+		_fall_speed.reset();
 		_reseals = 0;
 		_hold_start = NAN;
 		_catch_on_velocity = false;
@@ -784,6 +829,7 @@ bool CeilingPerch::startChecks(const hrt_abstime now, bool hand_back)
 		}
 	}
 
+	_takeoff_limit = _takeoff_height;
 	return true;
 }
 
@@ -962,6 +1008,11 @@ void CeilingPerch::step(const hrt_abstime now)
 				stop("arming refused", now);
 				break;
 			}
+
+		} else if (!_from_ground && !armed()) {
+			// asked for in the air and disarmed since (a kill, a landing): arming later must not start a climb
+			stop("disarmed before the perch had the vehicle", now);
+			break;
 		}
 
 		if (inOffboard() && armed()) {
@@ -971,7 +1022,24 @@ void CeilingPerch::step(const hrt_abstime now)
 		break;
 
 	case ceiling_perch_status_s::PHASE_TAKEOFF:
-		publishPosition(_x_hold, _y_hold, _z_start - _takeoff_height * ease(t / TAKEOFF_RAMP_TIME), now);
+
+		// A ceiling the sensor did not read on the ground (out of its range, or nearer than it reads) shows on the
+		// way up: the take-off ends as far under it as one read from the ground. Never down from where it is.
+		if (gapValid() && _vehicle_local_position.z_valid) {
+			const float height = _z_start - _vehicle_local_position.z;
+			const float limit = math::max(height + _gap - _param_perch_creep_gap.get() - TAKEOFF_MARGIN, height);
+
+			if (limit < _takeoff_limit - TAKEOFF_LIMIT_STEP) {
+				if (_takeoff_limit >= _takeoff_height) {
+					say(Notice::Info, "take-off height %.2f m, under the ceiling read on the way up", (double)limit);
+				}
+
+				_takeoff_limit = limit;
+			}
+		}
+
+		publishPosition(_x_hold, _y_hold,
+				_z_start - math::min(_takeoff_height * ease(t / TAKEOFF_RAMP_TIME), _takeoff_limit), now);
 
 		// settled in hover: the thrust is the hover thrust
 		if ((t > TAKEOFF_RAMP_TIME + TAKEOFF_SETTLE_TIME) && PX4_ISFINITE(_collective_thrust)) {
@@ -1209,6 +1277,7 @@ void CeilingPerch::contact(const hrt_abstime now, bool climb_steady)
 	}
 
 	_held_up.reset();
+	_fall_speed.reset();
 	_sealed = false;
 
 	if (!PX4_ISFINITE(_hold_start)) {
@@ -1257,12 +1326,13 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 	in.time = time - _contact_time;
 	in.speed = PX4_ISFINITE(_speed_reference) ? _rotor_speed / _speed_reference : NAN;
 	in.thrust = _collective_thrust / _hover_thrust_ref;
+	in.gap_new = _sensor_new;
 	in.gap_valid = gapValid();
 	in.gap = _gap;
 	in.down_speed_valid = down_speed_valid;
-	// the estimate's bias, as the downward sensor sees it, taken out: a biased estimate does not trigger top-ups
-	const float floor_bias = _floor_speed_bias.bias();
-	in.down_speed = _vehicle_local_position.vz + (PX4_ISFINITE(floor_bias) ? floor_bias : 0.f);
+	// How fast the vehicle moves down: the estimate less what it reads at rest, by itself. Not by the downward
+	// sensor: somebody walking under the vehicle steps the floor's distance, which read as a fall and ended the perch.
+	in.down_speed = _fall_speed.update(time, down_speed_valid, _vehicle_local_position.vz);
 	const float hold = _perch_hold.update(in) * _hover_thrust_ref;
 
 	// never not a number: the thrust before stays
@@ -1303,8 +1373,11 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 	_sealed = !_perch_hold.topupActive() && (gap_closed || unloaded || held_up);
 
 	if (events & PerchHold::EVENT_TOPUP_GAP) {
-		say(Notice::Warning, "gap opening (%.1f mm, down %.2f m/s): thrust top-up %d", (double)(1000.f * _gap),
-		    (double)_vehicle_local_position.vz, _perch_hold.topups());
+		say(Notice::Warning, "gap opening (%.1f mm): thrust top-up %d", (double)(1000.f * _gap), _perch_hold.topups());
+	}
+
+	if (events & PerchHold::EVENT_TOPUP_DOWN) {
+		say(Notice::Warning, "moving down (%.2f m/s): thrust top-up %d", (double)in.down_speed, _perch_hold.topups());
 	}
 
 	if (events & PerchHold::EVENT_TOPUP_LEAK) {
@@ -1345,13 +1418,13 @@ void CeilingPerch::stepPerched(float time, bool manual_control_lost, bool takeov
 
 	// came off the ceiling (a bump, too little thrust): it is already falling, so brake at once, then catch and land
 	if (events & PerchHold::EVENT_DETACHED) {
-		say(Notice::Warning, "detached from the ceiling after %.1f s (gap %.3f m, down %.2f m/s), catching",
-		    (double)in.time, (double)_gap, (double)_vehicle_local_position.vz);
+		say(Notice::Warning, "detached from the ceiling after %.1f s (%s: gap %.3f m, down %.2f m/s), catching",
+		    (double)in.time, _perch_hold.detachedByGap() ? "the gap" : "falling", (double)_gap, (double)in.down_speed);
 		_release_reason = ceiling_perch_status_s::RELEASE_DETACHED;
 		_z_release = _vehicle_local_position.z;
 		_yaw_hold = yaw();
-		// the estimate's reading at rest: the bias the downward sensor sees, if any
-		_down_speed_release = PX4_ISFINITE(floor_bias) ? -floor_bias : 0.f;
+		// the estimate's reading at rest, as it was on the ceiling
+		_down_speed_release = _fall_speed.atRest();
 		startBrake(now);
 		enter(ceiling_perch_status_s::PHASE_BRAKE, now);
 		return;
@@ -1453,6 +1526,11 @@ void CeilingPerch::startRelease(uint8_t reason, const hrt_abstime now, bool at_r
 	// the reading now is the climb, and a vehicle that only stopped on the ceiling would pass for one that fell:
 	// then what the estimate reads at rest by the upward sensor (its bias), or zero.
 	_down_speed_release = _vehicle_local_position.v_z_valid ? _vehicle_local_position.vz : NAN;
+
+	// perched for a while: what it has read over the last half second there, not in this one cycle
+	if (at_rest && _vehicle_local_position.v_z_valid && _fall_speed.settled(perchTime(now))) {
+		_down_speed_release = _fall_speed.atRest();
+	}
 
 	if (!at_rest) {
 		const float bias = _ceiling_speed_bias.bias();
@@ -1829,18 +1907,14 @@ void CeilingPerch::abortClimb(uint8_t reason, const hrt_abstime now)
 	const float catch_gap = _param_perch_catch_gap.get();
 	_release_reason = reason;
 	_hand_back = _hand_back && handBackAfter(reason);
-	_z_catch = z;
-
-	// out of the ceiling's suction: the catch gap below the last ceiling the sensor read
-	if (PX4_ISFINITE(_z_ceiling)) {
-		_z_catch = math::max(_z_catch, _z_ceiling + catch_gap);
-	}
-
-	// pressing on something the sensor did not see, or the sensor wrong: away from it
-	if ((reason == ceiling_perch_status_s::RELEASE_STALL) || (reason == ceiling_perch_status_s::RELEASE_SPEED_CHECK)) {
-		_z_catch = math::max(_z_catch, z + catch_gap);
-	}
-
+	// Out of the ceiling's suction: the catch gap below the ceiling as this perch read it on the way up, and not
+	// long ago. Pressing on something the sensor did not see, or the sensor wrong: away from it. Never under the
+	// floor: a ceiling "read" before the perch (a hand over the vehicle) under one the sensor does not reach placed
+	// the catch there.
+	const bool away = (reason == ceiling_perch_status_s::RELEASE_STALL)
+			  || (reason == ceiling_perch_status_s::RELEASE_SPEED_CHECK);
+	_z_catch = approachCatchHeight(z, _ceiling_height.z(perchTime(now)), catch_gap, away, _floor_height, _z_start,
+				       _from_ground);
 	_catch_from_sensor = true;
 	enter(ceiling_perch_status_s::PHASE_CATCH, now);
 }
@@ -2112,7 +2186,10 @@ void CeilingPerch::publishStatus(const hrt_abstime now)
 
 	status.probe_found = after_contact ? _perch_hold.probeFound() : NAN;
 	status.hover_thrust = _hover_thrust;
-	status.vertical_speed_bias = climbing ? _ceiling_speed_bias.bias() : _floor_speed_bias.bias();
+	// on the ceiling: what the estimate reads at rest there, as a climb
+	const bool perched = (_phase == ceiling_perch_status_s::PHASE_PERCHED);
+	status.vertical_speed_bias = climbing ? _ceiling_speed_bias.bias()
+				     : (perched ? -_fall_speed.atRest() : _floor_speed_bias.bias());
 	status.release_attempts = _release_attempts;
 	status.timestamp = now;
 	_status_pub.publish(status);
@@ -2238,7 +2315,8 @@ at PERCH_CREEP_VEL, and calls contact when the climb has stopped with the gap
 reading under 3 mm (or, for a sensor whose minimum range is above its height
 under the top, with the reading gone quiet within 30 mm), the climb speed
 corrected by the upward sensor. The climb stops, moves PERCH_CATCH_GAP below
-the ceiling and lands if the upward sensor goes silent, or if the vertical
+the ceiling (as this perch has read it in the last 3 s, and never nearer the
+floor than 0.3 m) and lands if the upward sensor goes silent, or if the vertical
 speed estimate and the upward sensor disagree by 0.2 m/s; it is slowed by as
 much as the gap closes faster than the estimate climbs. A vehicle that stops
 climbing on 1.2 times hover thrust, or is still on the ceiling in the catch,
@@ -2253,6 +2331,11 @@ fresh one and agree) at PERCH_SPD_HOLD of the speed measured in the steady
 climb, else in the take-off hover; without that speed it says why and holds
 the thrust. A gap above PERCH_TOPUP_GAP, or the rotors slowing PERCH_SEAL_DROP
 below the held speed, tops the thrust up until it seals again, 2 s at most.
+The vehicle is taken to have come off when it moves down at 0.3 m/s for 0.1 s,
+or when three upward readings in a row show a gap (one, with the vehicle
+moving down or the rotors slowing). Its downward speed is the estimate's less
+what that reads at rest, never the floor's distance: somebody may walk under
+a perched vehicle.
 
 After PERCH_HOLD_T, on 'release', at the battery reserve (or without battery
 data, where a reserve is set or the perch holds until told), when the pilot
@@ -2280,8 +2363,9 @@ wind, flight time, a failure detected) still act on the ceiling, and a perch
 does not start with a failsafe standing. The land detector does not call a
 vehicle on the ceiling landed. Before and after, PX4 acts as in any offboard
 flight, and this module follows its landing or ends. A disarm stops it.
-Stopped in the air, it asks for Hold, else Position mode (with manual
-control), else Land.
+'ceiling_perch stop' with a perch flying returns at once: the module lets go
+(again, where a release did not), flies the catch, asks for Hold, else Position
+mode (with manual control), else Land, and stops when one has the vehicle.
 
 An offboard source that flies the vehicle (the AE3 bridge) asks for a perch and
 for the release on ceiling_perch_command. The perch starts from its hover,
@@ -2313,7 +2397,38 @@ ceiling_perch perch
 	return 0;
 }
 
+int CeilingPerch::stopWhenClear()
+{
+	if (!is_running(desc)) {
+		return 1;
+	}
+
+	CeilingPerch *instance = get_instance<CeilingPerch>(desc);
+
+	if ((instance == nullptr) || !instance->active()) {
+		return 1;
+	}
+
+	if (!instance->request(Request::Stop)) {
+		PX4_ERR("busy with the previous command, try again");
+		return PX4_ERROR;
+	}
+
+	PX4_INFO("a perch is flying: the module stops when the vehicle is off the ceiling and with another mode");
+	return PX4_OK;
+}
+
 extern "C" __EXPORT int ceiling_perch_main(int argc, char *argv[])
 {
+	// 'stop' with a perch flying is the module's to do. PX4's stop forces a module out after 5 s, and a release that
+	// does not let go at once is tried again later than that: the vehicle was left on the ceiling, with no module.
+	if ((argc > 1) && (strcmp(argv[1], "stop") == 0)) {
+		const int stopping = CeilingPerch::stopWhenClear();
+
+		if (stopping != 1) {
+			return stopping;
+		}
+	}
+
 	return ModuleBase::main(CeilingPerch::desc, argc, argv);
 }

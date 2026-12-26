@@ -50,7 +50,7 @@ uint8 PROBE_PROBING = 2 # Lowering the held rotor speed
 uint8 PROBE_DONE = 3 # Holding the speed found (or the floor)
 float32 probe_found # [-] [@invalid NaN] Rotor speed at which the probe's leak began, fraction of the climb's
 float32 hover_thrust # [-] [@invalid NaN] Hover thrust measured in the brake, clear of the ceiling; the hover thrust estimator restarts from it
-float32 vertical_speed_bias # [m/s] [@invalid NaN] Climb speed estimate less a distance sensor's: the upward sensor's in the climb and creep, the downward one's otherwise
+float32 vertical_speed_bias # [m/s] [@invalid NaN] Climb speed estimate less a distance sensor's: the upward sensor's in the climb and creep, the downward one's otherwise. Perched: what the estimate reads at rest, as a climb
 uint8 release_attempts # [-] Releases begun on this perch (more than one: a release did not let go)
 
 uint8 release_reason # Why the vehicle left the ceiling or stopped climbing
