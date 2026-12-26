@@ -298,3 +298,101 @@ TEST_F(EkfHeldByContactTest, systemFlagUpdateSaysWhenItWasNotTaken)
 	flags.time_us += 100'000;
 	EXPECT_TRUE(_ekf->setSystemFlagData(flags));
 }
+
+// How far the height estimate goes, at the most, over 10 s in which the floor under the vehicle is 0.3 m nearer
+// for the middle 5 s (somebody walks under it), and how far the terrain estimate goes.
+static void floorStepsUnderTheVehicle(const std::shared_ptr<Ekf> &ekf, SensorSimulator &sim, float &height_moved,
+				      float &terrain_moved)
+{
+	const float height = ekf->getPosition()(2);
+	const float terrain = ekf->getTerrainVertPos();
+	height_moved = 0.f;
+	terrain_moved = 0.f;
+
+	for (int tenth = 0; tenth < 100; tenth++) {
+		const bool something_under = (tenth >= 25) && (tenth < 75);
+		sim._rng.setData(something_under ? 2.7f : 3.f, 100);
+		sim.runSeconds(0.1f);
+		height_moved = fmaxf(height_moved, fabsf(ekf->getPosition()(2) - height));
+		terrain_moved = fmaxf(terrain_moved, fabsf(ekf->getTerrainVertPos() - terrain));
+	}
+}
+
+TEST_F(EkfHeldByContactTest, rangeThatStepsMovesTheTerrainNotTheHeight)
+{
+	// GIVEN: the same vehicle twice, one held at its height by a contact
+	std::shared_ptr<Ekf> ekf_free = std::make_shared<Ekf>();
+	SensorSimulator sim_free(ekf_free);
+	EkfWrapper wrapper_free(ekf_free);
+	startAidedInAir(ekf_free, sim_free, wrapper_free);
+	ASSERT_TRUE(_ekf->control_status_flags().rng_hgt);
+
+	_ekf->set_height_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	sim_free.runSeconds(2);
+
+	// WHEN: the floor is 0.3 m nearer for 5 s, the vehicle not moving
+	float height_held, terrain_held, height_free, terrain_free;
+	floorStepsUnderTheVehicle(_ekf, _sensor_simulator, height_held, terrain_held);
+	floorStepsUnderTheVehicle(ekf_free, sim_free, height_free, terrain_free);
+
+	// THEN: held, the terrain takes the step and the height stays. Regression (flown): not told that the contact
+	// holds the height, the estimate took the range for it: 0.39 m of height, 0.095 m/s of vertical velocity.
+	EXPECT_LT(height_held, 0.02f);
+	EXPECT_NEAR(terrain_held, 0.3f, 0.03f);
+	EXPECT_LT(fabsf(_ekf->getVelocity()(2)), 0.02f);
+	EXPECT_GT(height_free, 0.1f);
+}
+
+TEST_F(EkfHeldByContactTest, rangeStillHoldsTheHeightWhileHeld)
+{
+	// GIVEN: held at its height, the range reading what it read
+	_ekf->set_height_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	const uint64_t fused_before = _ekf->aid_src_rng_hgt().time_last_fuse;
+
+	// WHEN: time passes over a floor that does not move
+	_sensor_simulator.runSeconds(10);
+
+	// THEN: the range goes on being fused as height (only its steps are not)
+	EXPECT_TRUE(_ekf->control_status_flags().rng_hgt);
+	EXPECT_GT(_ekf->aid_src_rng_hgt().time_last_fuse, fused_before + 9'000'000);
+}
+
+TEST_F(EkfHeldByContactTest, heightHeldEndsWithTheContact)
+{
+	// GIVEN: held, then let go
+	_ekf->set_height_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	_ekf->set_height_held_by_contact(false);
+	_sensor_simulator.runSeconds(1);
+
+	// WHEN: the vehicle drops 0.5 m in a second
+	const float height = _ekf->getPosition()(2);
+	_sensor_simulator.setTrajectoryTargetVelocity(Vector3f(0.f, 0.f, 0.5f));
+	_sensor_simulator.runTrajectorySeconds(1.f);
+
+	// THEN: the height follows it
+	EXPECT_GT(_ekf->getPosition()(2) - height, 0.3f);
+}
+
+TEST_F(EkfHeldByContactTest, rangeIsFusedAgainAfterItStepped)
+{
+	// GIVEN: held at its height, the range finder consistent with the vertical velocity
+	_ekf->set_height_held_by_contact(true);
+	_sensor_simulator.runSeconds(2);
+	ASSERT_TRUE(_ekf->control_status_flags().rng_kin_consistent);
+
+	// WHEN: the floor is 1.5 m nearer from one reading to the next (somebody walks under the vehicle)
+	_sensor_simulator._rng.setData(1.5f, 100);
+	_sensor_simulator.runSeconds(3);
+
+	// THEN: the terrain has taken it and the range goes on holding the height. Regression (flown): the step failed
+	// the range's check against the vertical velocity, which only a vehicle moving vertically passes again: the
+	// range was not fused for the rest of the perch and the height wandered on the barometer.
+	EXPECT_TRUE(_ekf->control_status_flags().rng_kin_consistent);
+	const uint64_t fused_before = _ekf->aid_src_rng_hgt().time_last_fuse;
+	_sensor_simulator.runSeconds(5);
+	EXPECT_GT(_ekf->aid_src_rng_hgt().time_last_fuse, fused_before + 4'000'000);
+	EXPECT_NEAR(_ekf->getHagl(), 1.5f, 0.05f);
+}

@@ -504,6 +504,12 @@ private:
 	void updateHorizontalDeadReckoningstatus();
 	void updateVerticalDeadReckoningStatus();
 
+	// held at its height by a contact, a range innovation over this is the terrain stepping, not the vehicle moving,
+	// once as many readings in a row have it, the same way: one reading is the range finder's noise
+	static constexpr float kHeldRangeStep{0.1f}; ///< [m]
+	static constexpr int8_t kHeldRangeStepSamples{3};
+	int8_t _held_range_step_count{0}; ///< readings in a row over kHeldRangeStep; negative for innovations below zero
+
 	static constexpr float kGyroBiasVarianceMin{1e-9f};
 	static constexpr float kAccelBiasVarianceMin{1e-9f};
 

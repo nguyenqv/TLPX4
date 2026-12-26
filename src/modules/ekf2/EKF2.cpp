@@ -2694,17 +2694,21 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 		ceiling_perch_status_s ceiling_perch_status;
 
 		if (_ceiling_perch_status_sub.copy(&ceiling_perch_status)) {
-			_ceiling_perch_sealed = (ceiling_perch_status.phase == ceiling_perch_status_s::PHASE_PERCHED)
-						&& ceiling_perch_status.sealed;
+			_ceiling_perch_perched = (ceiling_perch_status.phase == ceiling_perch_status_s::PHASE_PERCHED);
+			_ceiling_perch_sealed = _ceiling_perch_perched && ceiling_perch_status.sealed;
 			_ceiling_perch_status_timestamp = ceiling_perch_status.timestamp;
 		}
 	}
 
-	const bool held_by_contact = _ceiling_perch_sealed
-				     && (ekf2_timestamps.timestamp < _ceiling_perch_status_timestamp + 500_ms);
-	const bool held_changed = (held_by_contact != _held_by_contact);
+	const bool status_fresh = (ekf2_timestamps.timestamp < _ceiling_perch_status_timestamp + 500_ms);
+	const bool held_by_contact = _ceiling_perch_sealed && status_fresh;
+	// At its height for the whole of the perch, also in a top-up, where the seal is in question and the horizontal
+	// velocity is not held: the vehicle is on the ceiling or millimetres under it.
+	const bool height_held_by_contact = _ceiling_perch_perched && status_fresh;
+	const bool held_changed = (held_by_contact != _held_by_contact) || (height_held_by_contact != _height_held_by_contact);
+	_height_held_by_contact = height_held_by_contact;
 
-	if (held_changed) {
+	if (held_by_contact != _held_by_contact) {
 		_held_by_contact = held_by_contact;
 
 		if (_instance == 0) {
@@ -2776,6 +2780,7 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
 		}
 
 		flags.held_by_contact = _held_by_contact;
+		flags.height_held_by_contact = _height_held_by_contact;
 
 		_system_flags_pending = !_ekf.setSystemFlagData(flags);
 	}

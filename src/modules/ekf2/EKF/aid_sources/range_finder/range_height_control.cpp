@@ -67,7 +67,10 @@ void Ekf::controlRangeHaglFusion(const imuSample &imu_sample)
 			const Vector3f pos_offset_earth = _R_to_earth * pos_offset_body;
 			_range_sensor.setRange(_range_sensor.getRange() + pos_offset_earth(2) / _range_sensor.getCosTilt());
 
-			if (_control_status.flags.in_air) {
+			// Not while a contact holds the vehicle at its height: the range's rate then says nothing of the vehicle.
+			// Somebody walking under it fails the check by what a step is, and only the vehicle moving vertically
+			// takes that back, so the range was not fused for the rest of the perch.
+			if (_control_status.flags.in_air && !_height_held_by_contact) {
 				const bool horizontal_motion = _control_status.flags.fixed_wing
 							       || (sq(_state.vel(0)) + sq(_state.vel(1)) > fmaxf(P.trace<2>(State::vel.idx), 0.1f));
 
@@ -206,10 +209,36 @@ void Ekf::controlRangeHaglFusion(const imuSample &imu_sample)
 					_height_sensor_ref = HeightSensor::UNKNOWN;
 				}
 
-				if (_range_sensor.isDataHealthy()
-				    && _control_status.flags.rng_kin_consistent
-				   ) {
-					fuseHaglRng(aid_src, _control_status.flags.rng_hgt, _control_status.flags.rng_terrain);
+				// Held at its height by a contact (perched on a ceiling), the vehicle has not moved: a range that
+				// steps is the terrain's doing, somebody walking under it. Fused, a step of 0.3 m moved the height
+				// estimate 0.4 m and the vertical velocity 0.1 m/s; one the gate rejects is not seen for seconds. So
+				// the step goes into the terrain, whole, when a few readings in a row have shown it the same way;
+				// until then they are left out, as the one reading is that is only noise. Not by the range's rate
+				// against the vertical velocity, which a step fails by what it is. A range that only wanders is
+				// fused as ever, and keeps the height.
+				const bool range_stepped = _height_held_by_contact && _range_sensor.isDataHealthy()
+							   && (fabsf(aid_src.innovation) > kHeldRangeStep);
+
+				if (range_stepped) {
+					const bool below = (aid_src.innovation < 0.f);
+					const bool same_way = below ? (_held_range_step_count < 0) : (_held_range_step_count > 0);
+					const int8_t count = same_way ? static_cast<int8_t>(abs(_held_range_step_count) + 1) : int8_t{1};
+					_held_range_step_count = below ? static_cast<int8_t>(-count) : count;
+
+					if (count >= kHeldRangeStepSamples) {
+						resetTerrainToRng(aid_src);
+						resetAidSourceStatusZeroInnovation(aid_src);
+						_held_range_step_count = 0;
+					}
+
+				} else {
+					_held_range_step_count = 0;
+
+					if (_range_sensor.isDataHealthy()
+					    && _control_status.flags.rng_kin_consistent
+					   ) {
+						fuseHaglRng(aid_src, _control_status.flags.rng_hgt, _control_status.flags.rng_terrain);
+					}
 				}
 
 				const bool is_fusion_failing = isTimedOut(aid_src.time_last_fuse, _params.hgt_fusion_timeout_max);

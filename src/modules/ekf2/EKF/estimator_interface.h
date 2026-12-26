@@ -198,6 +198,11 @@ public:
 	// while optical flow says the vehicle moves)
 	void set_held_by_contact_fused(bool fused) { _control_status.flags.held_by_contact = fused; }
 
+	// held at its height by a contact in the air (e.g. perched on a ceiling, sealed or being pulled back on): what
+	// the range finder sees step is the terrain
+	void set_height_held_by_contact(bool held) { _height_held_by_contact = held; }
+	bool height_held_by_contact() const { return _height_held_by_contact; }
+
 	// return true if the attitude is usable
 	bool attitude_valid() const { return _control_status.flags.tilt_align; }
 
@@ -485,6 +490,7 @@ protected:
 	bool _external_wind_init{false};
 
 	bool _held_by_contact{false};
+	bool _height_held_by_contact{false};
 
 	// this is the current status of the filter control modes
 	filter_control_status_u _control_status{};

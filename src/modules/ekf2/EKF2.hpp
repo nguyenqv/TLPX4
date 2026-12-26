@@ -383,8 +383,10 @@ private:
 	uORB::Subscription _ceiling_perch_status_sub{ORB_ID(ceiling_perch_status)};
 	hrt_abstime _ceiling_perch_status_timestamp{0};
 	bool _ceiling_perch_sealed{false};
+	bool _ceiling_perch_perched{false};
 	bool _system_flags_pending{false}; ///< the last system flag update was not taken by the EKF
 	bool _held_by_contact{false};
+	bool _height_held_by_contact{false};
 
 	uORB::Subscription _vehicle_command_sub{ORB_ID(vehicle_command)};
 	uORB::Subscription _estimator_fusion_control_sub{ORB_ID(estimator_fusion_control)}; ///< replay mode input
